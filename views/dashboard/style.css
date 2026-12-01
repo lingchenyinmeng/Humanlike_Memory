@@ -240,3 +240,54 @@ button { cursor: pointer; font-family: inherit; font-size: 13px; border-radius: 
 .edit-form textarea:focus,
 .edit-form input:focus,
 .edit-form select:focus { border-color: var(--accent); }
+/* ===== 情绪标签 ===== */
+.tag.emo { color: var(--purple); border-color: rgba(167,139,250,.45); }
+.tag.nature-tease { color: var(--pink); border-color: rgba(244,114,182,.45); }
+.tag.nature-blame { color: var(--warn); border-color: rgba(251,191,36,.45); }
+.tag.nature-praise { color: var(--ok); border-color: rgba(74,222,128,.45); }
+/* ===== 操作提示 / 删除确认 / 导出 ===== */
+.op-hint { min-height: 18px; margin-top: 10px; font-size: 13px; color: var(--muted); }
+.op-hint.ok { color: var(--ok); }
+.op-hint.err { color: var(--bad); }
+.confirm-bar { align-items: center; }
+.confirm-text { color: var(--bad); font-size: 13px; margin-right: 4px; }
+.danger-solid {
+  background: var(--bad); color: #1a0d0d; border: none; font-weight: 600;
+}
+.danger-solid:hover { filter: brightness(1.08); }
+.danger-solid:disabled { opacity: .6; cursor: default; }
+.exp-scope { font-size: 12px; color: var(--muted); margin: 2px 0 4px; }
+#expText { font-family: Consolas, "Courier New", monospace; font-size: 12px; line-height: 1.5; }.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
+.chk input { accent-color: var(--accent); width: 15px; height: 15px; }
+/* ===== 待办 / 批量 / 勾选 / 高亮 / 为什么 ===== */
+.todo-bar { display: flex; gap: 10px; flex-wrap: wrap; margin: 4px 0 10px; }
+.todo-chip {
+  background: var(--panel); border: 1px solid var(--line); color: var(--muted);
+  border-radius: 10px; padding: 8px 14px; font-size: 13px;
+}
+.todo-chip b { color: var(--text); font-size: 15px; margin-right: 4px; }
+.todo-chip:hover { border-color: var(--accent); color: var(--text); }
+.batch-bar {
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  background: var(--panel2); border: 1px solid var(--line);
+  border-radius: 10px; padding: 10px 12px; margin-bottom: 10px;
+}
+#batchInfo { color: var(--accent); font-size: 13px; font-weight: 600; }
+.card .pick {
+  position: absolute; top: 10px; left: 10px; width: 16px; height: 16px;
+  accent-color: var(--accent); cursor: pointer;
+}
+.card { position: relative; }
+.card .content { padding-left: 26px; }
+.card .meta { padding-left: 26px; }
+mark { background: rgba(251,191,36,.35); color: var(--text); border-radius: 3px; padding: 0 2px; }
+.why { margin-top: 14px; border-top: 1px dashed var(--line); padding-top: 8px; }
+.why-title { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.emo-chips { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 6px 0 12px; }
+.emo-chip-label { color: var(--muted); font-size: 12px; }
+.emo-chip {
+  background: var(--panel); border: 1px solid var(--line); color: var(--muted);
+  border-radius: 14px; padding: 5px 12px; font-size: 12px;
+}
+.emo-chip b { color: var(--text); }
+.emo-chip:hover { border-color: var(--purple); color: var(--text); }

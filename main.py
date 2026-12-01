@@ -31,8 +31,10 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .core import activation
 from .core.classifier import build_atoms, extract_context, infer_fact_speaker
+from .core.emotion import classify_emotion
+from .core.nature import resolve_full
 from .core.conversation import ConversationStore
-from .core.injector import Injector
+from .core.injector import Injector, human_age
 from .core.cues import CueStore
 from .core.models import Atom, AtomStatus, Memory
 from .core.store import MemoryStore
@@ -103,7 +105,7 @@ class LingguangMemory(Star):
     @property
     def owner_name(self) -> str:
         """主人叫什么。迁移过来的老记忆没有 who_id，靠名字认。"""
-        return str(self.conf.get("owner_name", "噩壤") or "噩壤").strip()
+        return str(self.conf.get("owner_name", "") or "").strip()
 
     @property
     def owner_id(self) -> str:
@@ -134,6 +136,16 @@ class LingguangMemory(Star):
     async def initialize(self) -> None:
         self.store = MemoryStore(self.memory_db, self._cfg())
         await self.store.initialize()
+        # 名字配置：各模块的正则从这里取，不写死具体角色
+        try:
+            from .core import names as _names
+
+            _names.set_names(
+                bot_names=list(self._bot_names()),
+                owner_name=self.owner_name,
+            )
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 名字配置失败: {e!r}")
         self.conv = ConversationStore(self.conv_db)
         await self.conv.initialize()
         self.summarizer = Summarizer(self.context, self._cfg())
@@ -264,6 +276,11 @@ class LingguangMemory(Star):
             await self.store.promote_candidates()
         except Exception as e:
             logger.debug(f"[human_like_mem] 定时重判失败: {e!r}")
+        # 1.9 定性/情绪兜底：规则拿不准的，交给模型判一批
+        try:
+            await self._classify_pending()
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 模型定性失败: {e!r}")
         # 2. 给新记忆补向量（语义检索开着才做）
         try:
             await self._index_missing_vectors()
@@ -577,7 +594,204 @@ class LingguangMemory(Star):
                 0.0,
                 min(1.0, float(self.conf.get("activation_prob_factor", 1.0) or 1.0)),
             ),
+            # 热/冷的整体概率基数（热提高、冷压低）
+            "hot_base": max(0.0, float(self.conf.get("hot_prob_base", 1.6) or 1.6)),
+            "cold_base": max(0.0, float(self.conf.get("cold_prob_base", 0.45) or 0.45)),
+            # 重要性 → 概率的指数陡峭度
+            # 相关性：越是「对她说/提到她」的记忆，越容易被想起（热活化新自变量）
+            "k_hot": float(self.conf.get("imp_exp_k_hot", 2.2) or 2.2),
+            "k_cold": float(self.conf.get("imp_exp_k_cold", 2.8) or 2.8),
+            "rel_weights": str(
+                self.conf.get("hot_relevance_weights")
+                or activation.DEFAULT_RELEVANCE_WEIGHTS
+            ),
         }
+
+    def _relevance_factor_of(self, row: dict, weights: str = "") -> float:
+        """从活化行里读相关性，换算成概率倍率。"""
+        try:
+            md = json.loads(str(row.get("metadata") or "{}"))
+            rel = str(md.get("relevance") or "")
+        except Exception:
+            rel = ""
+        spec = weights or str(
+            self.conf.get("hot_relevance_weights") or activation.DEFAULT_RELEVANCE_WEIGHTS
+        )
+        return activation.relevance_factor(rel, spec)
+
+    # ---------- 定性 / 情绪：规则 + 模型兜底 ----------
+
+    async def _queue_uncertain(self, atoms: list[Atom]) -> None:
+        """定性或情绪拿不准的原子，排进模型兜底队列。"""
+        if self.store is None:
+            return
+        if not bool(self.conf.get("llm_classify_enabled", True)):
+            return
+        for a in atoms or []:
+            aid = int(getattr(a, "atom_id", 0) or 0)
+            if not aid:
+                continue
+            nconf = float(getattr(a, "nature_conf", 0) or 0)
+            econf = float(getattr(a, "emotion_conf", 0) or 0)
+            if nconf < 0.60 or econf < 0.60:
+                try:
+                    await self.store.queue_classify(aid, kind="both")
+                except Exception as e:
+                    logger.debug(f"[human_like_mem] 入定性队列失败: {e!r}")
+
+    async def _classify_pending(self) -> int:
+        """模型兜底：一次判一批（默认 10 条），结果回写。返回处理条数。"""
+        if self.store is None:
+            return 0
+        if not bool(self.conf.get("llm_classify_enabled", True)):
+            return 0
+        limit = max(1, int(self.conf.get("llm_classify_per_run", 10) or 10))
+        try:
+            batch = await self.store.next_classify_batch(limit)
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 取定性队列失败: {e!r}")
+            return 0
+        if not batch:
+            return 0
+        try:
+            provider = self.context.get_using_provider()
+        except Exception:
+            provider = None
+        if provider is None:
+            return 0
+
+        lines = "\n".join(
+            f'{r["aid"]}|{str(r["content"] or "")[:80]}'
+            for r in batch
+        )
+        prompt = (
+            "给下面每条记忆判两个标签，只输出 JSON 数组，不要解释。\n"
+            "nature 只能取：fact 陈述 / question 提问 / request 嘱托 / promise 承诺 / "
+            "praise 夸奖 / tease 调侃（善意地损） / blame 批评（指出问题） / "
+            "scold 真骂（脏字攻击） / emotion 情绪 / joke 玩笑。\n"
+            "emotion 只能取：" + "、".join(
+                f"{e}" for e in (
+                    "joy 快乐", "excitement 兴奋", "contentment 满足", "affection 温暖",
+                    "amusement 好笑", "pride 得意", "relief 安心", "gratitude 感激", "hope 期待",
+                    "sadness 悲伤", "loneliness 孤独", "disappointment 失落", "hurt 委屈",
+                    "guilt 愧疚", "shame 羞耻", "regret 后悔", "missing 想念",
+                    "anger 愤怒", "annoyance 烦躁", "resentment 怨气", "jealousy 嫉妒", "contempt 不屑",
+                    "fear 恐惧", "anxiety 焦虑", "worry 担心", "insecurity 不安",
+                    "surprise 惊讶", "confusion 困惑", "disgust 厌恶",
+                    "fatigue 疲惫", "calm 平静", "boredom 无聊", "embarrassment 尴尬",
+                    "shyness 害羞", "tenderness 心疼", "curiosity 好奇", "nostalgia 怀念",
+                    "neutral 中性",
+                )
+            ) + "。\n"
+            f"emotion_who 是谁的情绪：me（{str(self.conf.get('bot_name') or '她自己')}）/ owner（主人）/ other（别人）。\n"
+            "intensity 强度 0-1。\n"
+            '输出：[{"id":123,"nature":"tease","emotion":"hurt","emotion_who":"me","intensity":0.4}]\n\n'
+            f"记忆：\n{lines}"
+        )
+        try:
+            resp = await provider.text_chat(prompt=prompt, contexts=[])
+            raw = str(getattr(resp, "completion_text", "") or "")
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 模型定性失败: {e!r}")
+            for r in batch:
+                await self.store.finish_classify(int(r["qid"]), False, str(e)[:100])
+            return 0
+
+        import json as _json
+
+        arr: list = []
+        try:
+            i, j = raw.find("["), raw.rfind("]")
+            if i >= 0 and j > i:
+                arr = _json.loads(raw[i: j + 1])
+        except Exception:
+            arr = []
+        by_id = {int(x.get("id") or 0): x for x in arr if isinstance(x, dict)}
+        done = 0
+        for r in batch:
+            aid = int(r["aid"])
+            item = by_id.get(aid)
+            qid = int(r["qid"])
+            if not item:
+                await self.store.finish_classify(qid, False, "模型没给这一条")
+                continue
+            try:
+                nature = str(item.get("nature") or "").strip()
+                emotion = str(item.get("emotion") or "").strip()
+                who = str(item.get("emotion_who") or "").strip()
+                intensity = float(item.get("intensity") or 0.4)
+                if nature:
+                    await self.store.update_nature(
+                        aid, nature, reason="模型兜底判定", changed_by="llm"
+                    )
+                if emotion:
+                    await self.store.set_emotion(
+                        aid,
+                        emotion,
+                        0.75,
+                        {"who": who or "other", "intensity": intensity, "by": "llm"},
+                    )
+                await self.store.finish_classify(qid, True, f"{nature}/{emotion}")
+                done += 1
+            except Exception as e:
+                await self.store.finish_classify(qid, False, str(e)[:100])
+        if done:
+            logger.info(f"[human_like_mem] 模型定性 {done} 条")
+        return done
+
+    async def _resleep_reclassify(self, n: int = 10) -> int:
+        """睡眠重判：随机抽 10 条，重新安排置信度和标签。"""
+        if self.store is None:
+            return 0
+        if not bool(self.conf.get("sleep_reclassify_enabled", True)):
+            return 0
+        try:
+            atoms = await self.store.random_atoms(n)
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 抽取重判记忆失败: {e!r}")
+            return 0
+        changed = 0
+        for a in atoms:
+            if not self._sleeping:
+                break
+            try:
+                r = resolve_full(str(a.mtype or "fact"), str(a.content or ""))
+                emo = classify_emotion(
+                    str(a.content or ""),
+                    nature=str(r["nature"]),
+                    valence=float(a.valence or 0),
+                    arousal=float(a.arousal or 0),
+                    speaker=str(a.who_name or ""),
+                    target=str((r.get("meta") or {}).get("target") or ""),
+                )
+                if r["nature"] != str(a.nature or ""):
+                    await self.store.update_nature(
+                        a.atom_id,
+                        str(r["nature"]),
+                        reason=f"睡眠重判：{r['reason']}",
+                        changed_by="sleep",
+                    )
+                    changed += 1
+                cur_conf = float(getattr(a, "emotion_conf", 0) or 0)
+                new_conf = float(emo["conf"])
+                # 规则置信不如已有的（比如模型判过的），就别覆盖回去
+                if new_conf >= cur_conf or not str(getattr(a, "emotion", "") or ""):
+                    await self.store.set_emotion(
+                        a.atom_id,
+                        str(emo["emotion"]),
+                        new_conf,
+                        {
+                            "secondary": emo.get("secondary") or [],
+                            "intensity": emo.get("intensity") or 0.0,
+                            "who": emo.get("who") or "",
+                            "by": "sleep",
+                        },
+                    )
+            except Exception as e:
+                logger.debug(f"[human_like_mem] 睡眠重判失败 #{getattr(a, 'atom_id', 0)}: {e!r}")
+        if changed:
+            logger.info(f"[human_like_mem] 睡眠重判：抽 {len(atoms)} 条，改判 {changed} 条")
+        return changed
 
     async def _hot_spark(self, event: AstrMessageEvent) -> str:
         """聊天中突然想起一条：返回要注入的提示词片段（空串 = 没想起）。"""
@@ -604,10 +818,15 @@ class LingguangMemory(Star):
                     cd_days=cd,
                 )
                 * p_cfg["prob"]
+                * p_cfg["hot_base"]
+                * activation.importance_factor(imp, k=p_cfg["k_hot"])
+                * self._relevance_factor_of(r, p_cfg["rel_weights"])
                 * activation.proximity_factor(
                     str(r.get("note") or ""), str(r.get("content") or "")
                 )
             )
+            # 重要性 + 相关性叠起来会顶到 100%，留 10% 的「这次没想起来」
+            p = min(0.9, p)
             if p <= 0 or random.random() >= p:
                 continue
             try:
@@ -671,10 +890,13 @@ class LingguangMemory(Star):
                     cd_days=cd,
                 )
                 * cfg["prob"]
+                * cfg["cold_base"]
+                * activation.importance_factor(imp, k=cfg["k_cold"])
                 * activation.proximity_factor(
                     str(r.get("note") or ""), str(r.get("content") or "")
                 )
             )
+            p = min(1.0, p)
             if p <= 0 or random.random() >= p:
                 continue
             await self._proactive_think(r)
@@ -792,6 +1014,11 @@ class LingguangMemory(Star):
                         boosted += 1
             if not woke and self._sleeping and bool(self.conf.get("sleep_ai_refine", True)):
                 refined = await self._ai_refine(atoms)
+            # 睡眠重判：随机抽 10 条，重新安排置信度和标签（含情绪）
+            if not woke and self._sleeping:
+                await self._resleep_reclassify(
+                    int(self.conf.get("sleep_reclassify_count", 10) or 10)
+                )
         except Exception as e:
             logger.warning(f"[human_like_mem] 睡眠整理失败: {e!r}")
         finally:
@@ -1081,6 +1308,8 @@ class LingguangMemory(Star):
                 await self.store.add_atoms(atom_objs)
                 # 活化因子：给「揪着心」的那几条挂火花（记忆中自己冒出来）
                 await self._seed_activations(atom_objs)
+                # 定性/情绪拿不准的，排进模型兜底队列
+                await self._queue_uncertain(atom_objs)
             await self.conv.mark_summarized(session_id, int(msgs[-1]["id"]))
             logger.info(
                 f"[human_like_mem] {session_id} 总结完成: "
@@ -1857,7 +2086,8 @@ class LingguangMemory(Star):
         lines = ["想起来这些："]
         for a in atoms:
             tag = f"[{a.nature}]" if a.nature else ""
-            lines.append(f"- ({a.atom_id}) {a.content} {tag}")
+            when = human_age(a.create_time)
+            lines.append(f"- ({a.atom_id}) {a.content} {tag} — {when}")
             await self.store.touch(a.atom_id)
         return "\n".join(lines)
 
@@ -1889,9 +2119,10 @@ class LingguangMemory(Star):
             return "没翻到相关的原文。"
         lines = []
         for m in msgs:
-            t = time.strftime("%m-%d %H:%M", time.localtime(float(m.get("create_time") or 0)))
+            ts = float(m.get("create_time") or 0)
+            t = time.strftime("%m-%d %H:%M", time.localtime(ts))
             who = "我" if m.get("is_bot") else (m.get("sender_name") or m.get("sender_id") or "?")
-            lines.append(f"[{t}] {who}：{str(m.get('content') or '')[:200]}")
+            lines.append(f"[{t}·{human_age(ts)}] {who}：{str(m.get('content') or '')[:200]}")
         return "\n".join(lines)
 
     @filter.llm_tool(name="remember_this")

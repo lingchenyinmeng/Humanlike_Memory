@@ -5,8 +5,12 @@
   var PREFIX = "/page";
   var api = null;
   var tab = "memories";
-  var mem = { page: 1, size: 30, status: "", type: "", q: "" };
+  var mem = { page: 1, size: 30, status: "", type: "", emotion: "", q: "", low: "", order: "time" };
   var ppl = { page: 1, size: 40, status: "", q: "" };
+  var selected = {};        // 勾选的 atom id
+  var pageAtomIds = [];     // 当前页的 id 列表（导出当前页用）
+  var lastDeleted = null;   // {id, prev} 软删后撤销用
+  var emoNames = {};        // code -> 中文
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -51,10 +55,34 @@
       }).join("");
       $("badge").textContent = d.semantic ? "语义 开" : "关键词";
       $("cntMem").textContent = d.atoms_total || 0;
+      renderEmoChips(d.by_emotion_raw || {});
     } catch (e) {
       $("stats").innerHTML = '<div class="stat"><div class="k">统计失败</div><div class="v" style="font-size:12px">' +
         esc(e.message) + '</div></div>';
     }
+  }
+
+  function renderEmoChips(raw) {
+    var box = $("emoChips");
+    if (!box) return;
+    var keys = Object.keys(raw || {}).filter(function (k) { return k && k !== "neutral"; });
+    keys.sort(function (a, b) { return raw[b] - raw[a]; });
+    if (!keys.length) { box.innerHTML = ""; return; }
+    box.innerHTML =
+      '<span class="emo-chip-label">点一下按情绪筛：</span>' +
+      keys.slice(0, 14).map(function (k) {
+        return '<button class="emo-chip" data-code="' + esc(k) + '">' +
+          esc(emoNames[k] || k) + " <b>" + raw[k] + "</b></button>";
+      }).join("");
+    each(box.querySelectorAll(".emo-chip"), function (el) {
+      el.addEventListener("click", function () {
+        mem.emotion = el.dataset.code;
+        mem.page = 1;
+        if ($("fEmotion")) $("fEmotion").value = mem.emotion;
+        switchTab("memories");
+        loadMemories();
+      });
+    });
   }
 
   /* ================= 记忆 ================= */
@@ -63,9 +91,11 @@
     list.innerHTML = '<div class="empty">加载中…</div>';
     try {
       var d = await call("/atoms", {
-        page: mem.page, size: mem.size, status: mem.status, type: mem.type, q: mem.q
+        page: mem.page, size: mem.size, status: mem.status,
+        type: mem.type, emotion: mem.emotion, q: mem.q, low: mem.low, order: mem.order
       });
       var items = d.items || [];
+      pageAtomIds = items.map(function (a) { return a.id; });
       if (!items.length) {
         list.innerHTML = '<div class="empty">没有符合条件的记忆</div>';
         $("pager").innerHTML = "";
@@ -76,10 +106,31 @@
       each(list.querySelectorAll(".card"), function (el) {
         el.addEventListener("click", function () { showAtom(el.dataset.id); });
       });
+      each(list.querySelectorAll(".pick"), function (cb) {
+        cb.checked = !!selected[cb.dataset.id];
+        cb.addEventListener("click", function (e) { e.stopPropagation(); });
+        cb.addEventListener("change", function () {
+          if (this.checked) selected[this.dataset.id] = true;
+          else delete selected[this.dataset.id];
+          updateBatchBar();
+        });
+      });
       renderPager($("pager"), d.page, d.pages, function (p) { mem.page = p; loadMemories(); });
       $("footHint").textContent = "共 " + d.total + " 条";
     } catch (e) {
       list.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + "</div>";
+    }
+  }
+
+  function highlight(text) {
+    var s = esc(text);
+    var q = String(mem.q || "").trim();
+    if (!q) return s;
+    try {
+      var re = new RegExp("(" + esc(q).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")", "gi");
+      return s.replace(re, "<mark>$1</mark>");
+    } catch (e) {
+      return s;
     }
   }
 
@@ -92,13 +143,85 @@
     if (a.nature_cn) {
       tags.push('<span class="tag nature-' + esc(a.nature) + '">' + esc(a.nature_cn) + " " + a.nature_conf + "</span>");
     }
+    if (a.emotion_cn && a.emotion !== "neutral") {
+      var who = (a.emotion_meta && a.emotion_meta.who) || "";
+      var whoCn = who === "me" ? "她" : who === "owner" ? "主人" : who && who !== "other" ? who : "";
+      tags.push('<span class="tag emo">' + esc(a.emotion_cn) + (whoCn ? "·" + esc(whoCn) : "") + "</span>");
+    }
     if (a.privacy === "sensitive") tags.push('<span class="tag privacy">私密</span>');
     if (a.who_name) tags.push('<span class="tag">' + esc(a.who_name) + "</span>");
     tags.push('<span class="tag">重要性 ' + a.importance + "</span>");
     tags.push('<span class="tag time">' + esc(a.create_text) + " · " + esc(a.age) + "</span>");
     return '<div class="card st-' + esc(a.status) + '" data-id="' + a.id + '">' +
-      '<div class="content">' + esc(a.content) + "</div>" +
+      '<input type="checkbox" class="pick" data-id="' + a.id + '" title="选中做批量操作" />' +
+      '<div class="content">' + highlight(a.content) + "</div>" +
       '<div class="meta">' + tags.join("") + "</div></div>";
+  }
+
+  function updateBatchBar() {
+    var ids = Object.keys(selected);
+    var bar = $("batchBar");
+    if (!bar) return;
+    bar.hidden = ids.length === 0;
+    $("batchInfo").textContent = "已选 " + ids.length + " 条";
+  }
+
+  async function batchAction(action, status) {
+    var ids = Object.keys(selected).map(function (x) { return parseInt(x, 10); });
+    if (!ids.length) return;
+    if (!api || !api.apiPost) { $("footHint").textContent = "桥接不支持 POST"; return; }
+    try {
+      var d = await api.apiPost(PREFIX + "/atom/batch", {
+        ids: ids, action: action, status: status || "active"
+      });
+      $("footHint").textContent = "批量完成：" + ((d && d.done) || 0) + " 条";
+      selected = {};
+      updateBatchBar();
+      loadMemories();
+      loadStats();
+      loadTodos();
+    } catch (e) {
+      $("footHint").textContent = "批量失败：" + e.message;
+    }
+  }
+
+  async function loadTodos() {
+    var box = $("todoBar");
+    if (!box) return;
+    try {
+      var d = await call("/todos");
+      var items = [
+        ["calibrate", "待校准", d.calibrate],
+        ["ask_owner", "待问主人", d.ask_owner],
+        ["activations", "活化火花", d.activations],
+        ["archived", "遗忘库", d.archived]
+      ];
+      box.innerHTML = items.map(function (it) {
+        return '<button class="todo-chip" data-kind="' + it[0] + '">' +
+          '<b>' + (it[2] || 0) + '</b> ' + it[1] + "</button>";
+      }).join("");
+      each(box.querySelectorAll(".todo-chip"), function (el) {
+        el.addEventListener("click", function () {
+          var kind = el.dataset.kind;
+          if (kind === "activations") {
+            switchTab("activations");
+            return;
+          }
+          switchTab("memories");
+          if (kind === "calibrate") {
+            mem.low = "1"; mem.status = ""; if ($("fLow")) $("fLow").checked = true;
+          } else if (kind === "ask_owner") {
+            mem.low = ""; mem.status = ""; if ($("fLow")) $("fLow").checked = false;
+          } else if (kind === "archived") {
+            mem.low = ""; mem.status = "archived"; mem.order = "time";
+          }
+          mem.page = 1;
+          loadMemories();
+        });
+      });
+    } catch (e) {
+      box.innerHTML = "";
+    }
   }
 
   async function showAtom(id) {
@@ -120,6 +243,11 @@
       ["谁对谁", a.layer_cn],
       ["类型", a.type_cn + (a.subtype_cn ? " / " + a.subtype_cn : "")],
       ["性质", (a.nature_cn || "未定性") + (a.nature ? "（" + a.nature_conf + "）" : "")],
+      ["情绪", a.emotion_cn
+        ? a.emotion_cn + "（" + a.emotion_conf + "）"
+          + ((a.emotion_meta && a.emotion_meta.who) ? " · " + esc(a.emotion_meta.who) : "")
+          + ((a.emotion_meta && a.emotion_meta.intensity != null) ? " · 强度 " + a.emotion_meta.intensity : "")
+        : "-"],
       ["说话人", (a.who_name || "-") + (a.who_id ? " (" + a.who_id + ")" : "")],
       ["来源", a.source === "group" ? "群聊" : a.source === "private" ? "私聊" : "-"],
       ["隐私", a.privacy === "sensitive" ? "私密（不外带）" : "普通"],
@@ -138,13 +266,98 @@
       });
       html += "</div></div>";
     }
+    // 这条记忆怎么来的
+    var why = [];
+    if (a.memory_summary) why.push(["那次对话", a.memory_summary]);
+    if (a.memory_time) why.push(["总结时间", a.memory_time + (a.memory_is_group ? "（群聊）" : "（私聊）")]);
+    if (a.session_id) why.push(["会话", a.session_id]);
+    var rel = (a.metadata && a.metadata.relevance) || "";
+    if (rel) {
+      var relCn = { direct: "对她说的话", mention: "提到她", about: "关于她的事", unrelated: "和她无关" }[rel] || rel;
+      why.push(["相关性", relCn]);
+    }
+    if (a.nature_reason) why.push(["判定依据", a.nature_reason]);
+    if (why.length) {
+      html += '<div class="why"><div class="why-title">这条记忆怎么来的</div>';
+      why.forEach(function (w) {
+        html += '<div class="row"><div class="k">' + w[0] + '</div><div class="v">' + esc(w[1]) + "</div></div>";
+      });
+      html += "</div>";
+    }
     html += '<div class="act-bar">' +
       '<button class="primary" id="atomEdit">编辑</button>' +
-      '<button class="ghost danger" id="atomDel">删除</button>' +
-      "</div>";
+      '<button class="ghost" id="atomRejudge">重新判</button>' +
+      '<button class="ghost danger" id="atomDel">移入遗忘库</button>' +
+      "</div>" +
+      '<div class="op-hint" id="opHint"></div>';
     $("dBody").innerHTML = html;
     $("atomEdit").addEventListener("click", function () { renderAtomEdit(a); });
-    $("atomDel").addEventListener("click", function () { deleteAtom(a.id); });
+    $("atomRejudge").addEventListener("click", function () { rejudgeAtom(a.id, this); });
+    $("atomDel").addEventListener("click", function () { renderAtomDeleteConfirm(a); });
+  }
+
+  async function rejudgeAtom(id, btn) {
+    if (!api || !api.apiPost) { hint("桥接不支持 POST", true); return; }
+    try {
+      if (btn) { btn.disabled = true; btn.textContent = "判中…"; }
+      var d = await api.apiPost(PREFIX + "/atom/reclassify", { atom_id: id });
+      loadMemories();
+      loadTodos();
+      var fresh = await call("/atom", { id: id });
+      renderAtom(fresh);
+      hint("已重判：" + ((d && d.nature_cn) || "") + " / " + ((d && d.emotion_cn) || ""));
+    } catch (e) {
+      hint("重判失败：" + e.message, true);
+      if (btn) { btn.disabled = false; btn.textContent = "重新判"; }
+    }
+  }
+
+  function renderAtomDeleteConfirm(a) {
+    var bar = $("dBody").querySelector(".act-bar");
+    if (!bar) return;
+    bar.className = "act-bar confirm-bar";
+    bar.innerHTML =
+      '<span class="confirm-text">把 #' + a.id + " 移入遗忘库？（可撤销）</span>" +
+      '<button class="danger-solid" id="delYes">确认移入</button>' +
+      '<button class="ghost" id="delNo">取消</button>';
+    $("delYes").addEventListener("click", function () { deleteAtom(a.id, this, a.status); });
+    $("delNo").addEventListener("click", function () { renderAtom(a); });
+  }
+
+  function hint(text, isErr) {
+    var el = $("opHint");
+    if (!el) return;
+    el.textContent = text || "";
+    el.className = "op-hint" + (isErr ? " err" : text ? " ok" : "");
+  }
+
+  function showUndo(id, prev) {
+    var bar = $("dBody").querySelector(".act-bar");
+    if (!bar) return;
+    bar.className = "act-bar confirm-bar";
+    bar.innerHTML =
+      '<span class="confirm-text">#' + id + " 已移入遗忘库</span>" +
+      '<button class="primary" id="undoBtn">撤销</button>' +
+      '<button class="ghost" id="undoClose">关闭</button>';
+    $("undoBtn").addEventListener("click", function () { undoDelete(id, prev, this); });
+    $("undoClose").addEventListener("click", function () { $("mask").classList.remove("show"); });
+  }
+
+  async function undoDelete(id, prev, btn) {
+    if (!api || !api.apiPost) return;
+    try {
+      if (btn) btn.disabled = true;
+      await api.apiPost(PREFIX + "/atom/restore", { atom_id: id, status: prev || "active" });
+      var fresh = await call("/atom", { id: id });
+      renderAtom(fresh);
+      hint("已撤销，恢复了");
+      loadMemories();
+      loadStats();
+      loadTodos();
+    } catch (e) {
+      hint("撤销失败：" + e.message, true);
+      if (btn) btn.disabled = false;
+    }
   }
 
   function renderAtomEdit(a) {
@@ -174,7 +387,7 @@
   }
 
   async function saveAtom(a) {
-    if (!api || !api.apiPost) { alert("桥接不支持 POST"); return; }
+    if (!api || !api.apiPost) { hint("桥接不支持 POST", true); return; }
     var body = {
       atom_id: a.id,
       content: $("eContent").value,
@@ -189,23 +402,116 @@
       loadStats();
       var fresh = await call("/atom", { id: a.id });
       renderAtom(fresh);
+      hint("已保存");
       $("dBody").scrollTop = 0;
     } catch (e) {
-      alert("保存失败：" + e.message);
+      hint("保存失败：" + e.message, true);
       $("atomSave").disabled = false;
     }
   }
 
-  async function deleteAtom(id) {
-    if (!confirm("确定删除记忆 #" + id + "？删了就找不回来了。")) return;
-    if (!api || !api.apiPost) { alert("桥接不支持 POST"); return; }
+  async function deleteAtom(id, btn, prevStatus) {
+    if (!api || !api.apiPost) { hint("桥接不支持 POST", true); return; }
     try {
-      await api.apiPost(PREFIX + "/atom/delete", { atom_id: id });
-      $("mask").classList.remove("show");
+      if (btn) { btn.disabled = true; btn.textContent = "移入中…"; }
+      await api.apiPost(PREFIX + "/atom/delete", { atom_id: id, soft: true });
+      showUndo(id, prevStatus || "active");
       loadMemories();
       loadStats();
+      loadTodos();
     } catch (e) {
-      alert("删除失败：" + e.message);
+      hint("操作失败：" + e.message, true);
+      if (btn) { btn.disabled = false; btn.textContent = "确认移入"; }
+    }
+  }
+
+  /* ================= 导出 ================= */
+
+  var expContent = "";
+  var expName = "";
+
+  function openExport() {
+    var scope = [];
+    if (mem.status) scope.push("状态=" + $("fStatus").options[$("fStatus").selectedIndex].text);
+    if (mem.type) scope.push("类型=" + $("fType").options[$("fType").selectedIndex].text);
+    if (mem.emotion) scope.push("情绪=" + ($("fEmotion") ? $("fEmotion").options[$("fEmotion").selectedIndex].text : mem.emotion));
+    if (mem.q) scope.push("关键词=" + mem.q);
+    $("expScope").textContent = scope.length
+      ? "范围：" + scope.join(" · ")
+      : "范围：全部记忆（当前未筛选）";
+    $("expText").value = "";
+    expContent = "";
+    $("expHint").textContent = "";
+    $("expMask").classList.add("show");
+  }
+
+  async function genExport() {
+    var fmt = $("expFormat").value;
+    var scope = ($("expScopeSel") && $("expScopeSel").value) || "filtered";
+    var params = {
+      format: fmt, status: mem.status, type: mem.type,
+      emotion: mem.emotion, q: mem.q, limit: 2000
+    };
+    if (scope === "page") {
+      params.limit = mem.size;
+      params.offset = (mem.page - 1) * mem.size;
+    } else if (scope === "picked") {
+      var ids = Object.keys(selected);
+      if (!ids.length) { $("expHint").textContent = "还没勾选任何记忆"; return; }
+      params.ids = ids.join(",");
+      params.limit = ids.length;
+    }
+    $("expHint").textContent = "生成中…";
+    try {
+      var d = await call("/export", params);
+      expContent = d.content || "";
+      expName = d.filename || "记忆导出.txt";
+      $("expText").value = expContent;
+      $("expHint").textContent = "已生成 " + (d.count || 0) + " 条";
+    } catch (e) {
+      $("expHint").textContent = "生成失败：" + e.message;
+    }
+  }
+
+  function copyExport() {
+    if (!expContent) { $("expHint").textContent = "先点「生成」"; return; }
+    var ta = $("expText");
+    try {
+      ta.removeAttribute("readonly");
+      ta.select();
+      var ok = document.execCommand && document.execCommand("copy");
+      ta.setAttribute("readonly", "readonly");
+      if (ok) { $("expHint").textContent = "已复制到剪贴板"; return; }
+    } catch (e) {}
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(expContent).then(
+        function () { $("expHint").textContent = "已复制到剪贴板"; },
+        function () { $("expHint").textContent = "复制被拦，请手动全选复制"; }
+      );
+    } else {
+      $("expHint").textContent = "复制被拦，请手动全选复制";
+    }
+  }
+
+  function dlExport() {
+    if (!expContent) { $("expHint").textContent = "先点「生成」"; return; }
+    try {
+      var type = expName.endsWith(".json") ? "application/json"
+        : expName.endsWith(".csv") ? "text/csv" : "text/markdown";
+      var blob = new Blob([expContent], { type: type + ";charset=utf-8" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = expName;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () {
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }, 1000);
+      $("expHint").textContent = "已开始下载（若被拦，用「复制」）";
+    } catch (e) {
+      $("expHint").textContent = "下载失败，用「复制」吧";
     }
   }
 
@@ -630,6 +936,12 @@
     $("fQ").addEventListener("keydown", function (e) { if (e.key === "Enter") $("searchBtn").click(); });
     $("fStatus").addEventListener("change", function () { mem.status = this.value; mem.page = 1; loadMemories(); });
     $("fType").addEventListener("change", function () { mem.type = this.value; mem.page = 1; loadMemories(); });
+    var fE = $("fEmotion");
+    if (fE) fE.addEventListener("change", function () { mem.emotion = this.value; mem.page = 1; loadMemories(); });
+    var fL = $("fLow");
+    if (fL) fL.addEventListener("change", function () { mem.low = this.checked ? "1" : ""; mem.page = 1; loadMemories(); });
+    var fS = $("fSize");
+    if (fS) fS.addEventListener("change", function () { mem.size = parseInt(this.value, 10) || 30; mem.page = 1; loadMemories(); });
     $("pSearchBtn").addEventListener("click", function () {
       ppl.q = $("pQ").value.trim(); ppl.page = 1; loadPeople();
     });
@@ -637,6 +949,41 @@
     $("pStatus").addEventListener("change", function () { ppl.status = this.value; ppl.page = 1; loadPeople(); });
     $("closeBtn").addEventListener("click", function () { $("mask").classList.remove("show"); });
     $("mask").addEventListener("click", function (e) { if (e.target === $("mask")) $("mask").classList.remove("show"); });
+    var eB = $("exportBtn");
+    if (eB) eB.addEventListener("click", openExport);
+    var eC = $("expClose");
+    if (eC) eC.addEventListener("click", function () { $("expMask").classList.remove("show"); });
+    var eM = $("expMask");
+    if (eM) eM.addEventListener("click", function (e) { if (e.target === $("expMask")) $("expMask").classList.remove("show"); });
+    var eG = $("expGen");
+    if (eG) eG.addEventListener("click", genExport);
+    var eP = $("expCopy");
+    if (eP) eP.addEventListener("click", copyExport);
+    var eD = $("expDl");
+    if (eD) eD.addEventListener("click", dlExport);
+    var fO = $("fOrder");
+    if (fO) fO.addEventListener("change", function () { mem.order = this.value; mem.page = 1; loadMemories(); });
+    var bS = $("bStatus");
+    if (bS) bS.addEventListener("click", function () { batchAction("status", $("bStatusSel").value); });
+    var bD = $("bDelete");
+    if (bD) bD.addEventListener("click", function () {
+      if (!this.dataset.armed) {
+        this.dataset.armed = "1";
+        this.textContent = "确认移入？";
+        return;
+      }
+      delete this.dataset.armed;
+      this.textContent = "移入遗忘库";
+      batchAction("delete");
+    });
+    var bE = $("bExport");
+    if (bE) bE.addEventListener("click", function () {
+      if ($("expScopeSel")) $("expScopeSel").value = "picked";
+      openExport();
+      $("expHint").textContent = Object.keys(selected).length ? "" : "还没勾选任何记忆";
+    });
+    var bC = $("bClear");
+    if (bC) bC.addEventListener("click", function () { selected = {}; updateBatchBar(); loadMemories(); });
     var aK = $("aKind");
     if (aK) aK.addEventListener("change", function () { aKindFilter = this.value; loadActivations(); });
     var aR = $("aRefresh");
@@ -659,9 +1006,26 @@
       $("list").innerHTML = '<div class="empty">桥接不可用时读不到数据</div>';
       return;
     }
+    await loadEmotionOptions();
     await loadStats();
+    loadTodos();
     await loadMemories();
     loadActivations();
+  }
+
+  async function loadEmotionOptions() {
+    var sel = $("fEmotion");
+    if (!sel) return;
+    try {
+      var d = await call("/emotions");
+      var items = d.items || [];
+      items.forEach(function (e) { emoNames[e.code] = e.name; });
+      sel.innerHTML = '<option value="">全部情绪</option>' + items.map(function (e) {
+        return '<option value="' + esc(e.code) + '">' + esc(e.name) + "</option>";
+      }).join("");
+    } catch (e) {
+      /* 情绪库读不到就不显示筛选 */
+    }
   }
 
   if (document.readyState === "loading") {

@@ -169,6 +169,48 @@ def proximity_factor(note: str, content: str, now: float | None = None) -> float
     return date_proximity_factor(days_until(content, now))
 
 
+def importance_factor(importance: float, *, k: float = 2.2) -> float:
+    """重要性 → 概率倍率，指数级。
+
+    imp=0.5 → 1.0；越低越小、越高越大（k 越大越陡）：
+      k=2.2：imp 0.1 → 0.41 / 0.3 → 0.64 / 0.7 → 1.55 / 0.9 → 2.41 / 1.0 → 3.00
+      k=2.8：imp 0.1 → 0.33 / 0.3 → 0.57 / 0.7 → 1.75 / 0.9 → 3.06 / 1.0 → 4.06
+    """
+    imp = max(0.0, min(1.0, float(importance or 0.0)))
+    return round(math.exp(float(k) * (imp - 0.5)), 3)
+
+
+# 相关性 → 概率倍率（热活化用）：越跟她有关，越容易被想起
+DEFAULT_RELEVANCE_WEIGHTS = "direct=2.0,mention=1.5,about=1.0,unrelated=0.4"
+
+
+def parse_weights(spec: str) -> dict[str, float]:
+    """把 "direct=2,mention=1.5" 解析成字典。"""
+    out: dict[str, float] = {}
+    for part in str(spec or "").split(","):
+        k, sep, v = part.partition("=")
+        if not sep:
+            continue
+        key = k.strip().lower()
+        try:
+            val = float(v.strip())
+        except (TypeError, ValueError):
+            continue
+        if key:
+            out[key] = val
+    return out
+
+
+def relevance_factor(
+    relevance: str, spec: str = DEFAULT_RELEVANCE_WEIGHTS
+) -> float:
+    """相关性 → 概率倍率。direct 2.0 / mention 1.5 / about 1.0 / unrelated 0.4。"""
+    rel = str(relevance or "").strip().lower()
+    if not rel:
+        return 1.0
+    return float(parse_weights(spec).get(rel, 1.0))
+
+
 __all__ = [
     "seed_for",
     "cooldown_days",
@@ -177,4 +219,8 @@ __all__ = [
     "days_until",
     "date_proximity_factor",
     "proximity_factor",
+    "importance_factor",
+    "DEFAULT_RELEVANCE_WEIGHTS",
+    "parse_weights",
+    "relevance_factor",
 ]

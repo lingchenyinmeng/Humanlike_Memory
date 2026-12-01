@@ -314,5 +314,71 @@
     "hint": "留空自动用最近一次主人私聊",
     "type": "string",
     "default": ""
+  },
+  "emotion_enabled": {
+    "description": "情绪分类",
+    "hint": "每条记忆按情绪库打标签（40 条预置），区分是谁的情绪",
+    "type": "bool",
+    "default": true
+  },
+  "llm_classify_enabled": {
+    "description": "定性模型兜底",
+    "hint": "规则拿不准（置信<0.6）的定性/情绪，排队交给模型判",
+    "type": "bool",
+    "default": true
+  },
+  "llm_classify_per_run": {
+    "description": "每轮兜底条数",
+    "hint": "每次后台循环最多判几条（一次调用判一批）",
+    "type": "int",
+    "default": 10
+  },
+  "sleep_reclassify_enabled": {
+    "description": "睡眠重判",
+    "hint": "每次睡眠随机抽几条记忆，重新安排置信度和标签",
+    "type": "bool",
+    "default": true
+  },
+  "sleep_reclassify_count": {
+    "description": "睡眠重判条数",
+    "hint": "每次睡眠抽多少条",
+    "type": "int",
+    "default": 10
+  },
+  "hot_prob_base": {
+    "description": "热活化概率基数",
+    "hint": "聊天中想起的整体倍率，>1 提高。默认 1.6",
+    "type": "float",
+    "default": 1.6
+  },
+  "cold_prob_base": {
+    "description": "冷活化概率基数",
+    "hint": "空闲时主动想起的整体倍率，<1 压低。默认 0.45",
+    "type": "float",
+    "default": 0.45
+  },
+  "imp_exp_k_hot": {
+    "description": "热：重要性指数陡度",
+    "hint": "越大，低重要性越难想起、高重要性越容易。默认 2.2",
+    "type": "float",
+    "default": 2.2
+  },
+  "imp_exp_k_cold": {
+    "description": "冷：重要性指数陡度",
+    "hint": "默认 2.8（比热更陡）",
+    "type": "float",
+    "default": 2.8
+  },
+  "hot_relevance_weights": {
+    "description": "热活化的相关性倍率",
+    "hint": "格式 类型=倍率，逗号分隔。direct=对她说 / mention=提到她 / about=关于她 / unrelated=无关",
+    "type": "string",
+    "default": "direct=2.0,mention=1.5,about=1.0,unrelated=0.4"
+  },
+  "time_group": {
+    "description": "记忆按时间分組",
+    "hint": "开启后，注入的记忆按「刚刚/今天/昨天/前几天/更早」分組，让她分得清刚发生和很久以前",
+    "type": "bool",
+    "default": true
   }
 }

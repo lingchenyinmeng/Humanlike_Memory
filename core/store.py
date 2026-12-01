@@ -253,6 +253,10 @@ class MemoryStore:
                 "partition_key": "TEXT DEFAULT ''",
                 "topic": "TEXT DEFAULT ''",
                 "privacy": "TEXT DEFAULT ''",
+                "nature_meta": "TEXT DEFAULT '{}'",
+                "emotion": "TEXT DEFAULT ''",
+                "emotion_conf": "REAL DEFAULT 0",
+                "emotion_meta": "TEXT DEFAULT '{}'",
             }
             cur = await db.execute("PRAGMA table_info(atoms)")
             existing = {row[1] for row in await cur.fetchall()}
@@ -298,6 +302,58 @@ class MemoryStore:
                 )
                 """
             )
+            # 情绪库：可扩展（内置 40 条，主人也能加）
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS emotion_lib (
+                    code     TEXT PRIMARY KEY,
+                    name     TEXT NOT NULL,
+                    parent   TEXT DEFAULT '',
+                    valence  REAL DEFAULT 0,
+                    arousal  REAL DEFAULT 0.5,
+                    keywords TEXT DEFAULT '[]',
+                    note     TEXT DEFAULT '',
+                    builtin  INTEGER DEFAULT 1,
+                    enabled  INTEGER DEFAULT 1
+                )
+                """
+            )
+            # 定性兜底队列：规则拿不准的原子排队等模型判
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS classify_queue (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    atom_id    INTEGER NOT NULL,
+                    kind       TEXT DEFAULT 'both',
+                    created_at REAL NOT NULL,
+                    tries      INTEGER DEFAULT 0,
+                    done       INTEGER DEFAULT 0,
+                    result     TEXT DEFAULT ''
+                )
+                """
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cq_done ON classify_queue(done, id)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_emotion ON atoms(emotion)"
+            )
+            # 播种情绪库（只在空库时写一次）
+            cur = await db.execute("SELECT COUNT(*) FROM emotion_lib")
+            if int((await cur.fetchone())[0]) == 0:
+                from .emotion import lib_rows
+
+                for e in lib_rows():
+                    await db.execute(
+                        "INSERT OR IGNORE INTO emotion_lib"
+                        "(code, name, parent, valence, arousal, keywords, builtin, enabled) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 1, 1)",
+                        (
+                            e["code"], e["name"], e["parent"], e["valence"],
+                            e["arousal"], json.dumps(e["keywords"], ensure_ascii=False),
+                        ),
+                    )
+                logger.info(f"[human_like_mem] 情绪库播种 {len(lib_rows())} 条")
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_mem_time ON memories(create_time)"
             )
@@ -514,21 +570,25 @@ class MemoryStore:
                     INSERT INTO atoms (
                         memory_id, content, layer, mtype, subtype, classify_conf,
                         nature, nature_conf, nature_source,
-                        nature_reason, nature_evidence, nature_by, nature_ver,
+                        nature_reason, nature_evidence, nature_by, nature_ver, nature_meta,
                         who_id, who_name, person_ids,
                         said_at, context, source, with_owner, partition_key, topic,
                         privacy, evidence, recall_count, valence, arousal,
                         status, importance, create_time, last_access,
                         last_reinforce, reinforce_count, ttl_days, expires_at,
-                        session_id, persona_id, metadata
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        session_id, persona_id, metadata, emotion, emotion_conf, emotion_meta
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         atom.memory_id, atom.content, atom.layer, atom.mtype,
                         atom.subtype, atom.classify_conf, atom.nature,
                         atom.nature_conf, atom.nature_source,
                         atom.nature_reason, atom.nature_evidence,
-                        atom.nature_by, atom.nature_ver, atom.who_id,
+                        atom.nature_by, atom.nature_ver,
+                        json.dumps(
+                            getattr(atom, "nature_meta", {}) or {},
+                            ensure_ascii=False,
+                        ), atom.who_id,
                         atom.who_name,
                         json.dumps(atom.person_ids or [], ensure_ascii=False),
                         atom.said_at,
@@ -544,6 +604,12 @@ class MemoryStore:
                         atom.reinforce_count, atom.ttl_days, atom.expires_at,
                         atom.session_id, atom.persona_id,
                         json.dumps(atom.metadata, ensure_ascii=False),
+                        str(getattr(atom, "emotion", "") or ""),
+                        float(getattr(atom, "emotion_conf", 0.0) or 0.0),
+                        json.dumps(
+                            getattr(atom, "emotion_meta", {}) or {},
+                            ensure_ascii=False,
+                        ),
                     ),
                 )
                 aid = int(cursor.lastrowid)
@@ -1053,6 +1119,99 @@ class MemoryStore:
             await db.commit()
             return cursor.rowcount > 0
 
+    # ---------- 情绪 ----------
+
+    async def emotion_lib_all(self) -> list[dict]:
+        """情绪库全量（按基本情绪分组）。"""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT * FROM emotion_lib WHERE enabled=1 ORDER BY parent, code"
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def set_emotion(
+        self, atom_id: int, emotion: str, conf: float, meta: dict | None = None
+    ) -> bool:
+        """写一条原子的情绪。"""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE atoms SET emotion=?, emotion_conf=?, emotion_meta=? WHERE id=?",
+                (
+                    str(emotion or ""),
+                    float(conf or 0),
+                    json.dumps(meta or {}, ensure_ascii=False),
+                    int(atom_id),
+                ),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def emotion_stats(self) -> list[dict]:
+        """情绪分布。"""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT e.code, e.name, COUNT(a.id) n FROM emotion_lib e "
+                "LEFT JOIN atoms a ON a.emotion = e.code "
+                "GROUP BY e.code HAVING n > 0 ORDER BY n DESC"
+            )
+            return [
+                {"code": r["code"], "name": r["name"], "n": int(r["n"] or 0)}
+                for r in await cur.fetchall()
+            ]
+
+    # ---------- 定性兜底队列 ----------
+
+    async def queue_classify(self, atom_id: int, kind: str = "both") -> None:
+        """规则拿不准的原子入队，等模型判（同一个原子不重复排队）。"""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT id FROM classify_queue WHERE atom_id=? AND done=0", (int(atom_id),)
+            )
+            if await cur.fetchone() is not None:
+                return
+            await db.execute(
+                "INSERT INTO classify_queue(atom_id, kind, created_at) VALUES (?, ?, ?)",
+                (int(atom_id), str(kind or "both"), time.time()),
+            )
+            await db.commit()
+
+    async def next_classify_batch(self, limit: int = 10) -> list[dict]:
+        """取一批待判的原子（带正文）。"""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT q.id AS qid, q.atom_id AS aid, q.kind, a.content, "
+                "a.nature, a.emotion, a.who_name "
+                "FROM classify_queue q JOIN atoms a ON a.id = q.atom_id "
+                "WHERE q.done = 0 ORDER BY q.id ASC LIMIT ?",
+                (max(1, int(limit)),),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def finish_classify(self, qid: int, ok: bool, result: str = "") -> None:
+        async with self._connect() as db:
+            if ok:
+                await db.execute(
+                    "UPDATE classify_queue SET done=1, result=? WHERE id=?",
+                    (str(result or "")[:400], int(qid)),
+                )
+            else:
+                await db.execute(
+                    "UPDATE classify_queue SET tries = tries + 1, "
+                    "done = CASE WHEN tries + 1 >= 3 THEN -1 ELSE 0 END, result=? WHERE id=?",
+                    (str(result or "")[:400], int(qid)),
+                )
+            await db.commit()
+
+    async def random_atoms(self, n: int = 10) -> list[Atom]:
+        """随机抽几条（睡眠重判用）。"""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT * FROM atoms WHERE status IN ('active','candidate') "
+                "ORDER BY RANDOM() LIMIT ?",
+                (max(1, int(n)),),
+            )
+            return [self._row_to_atom(r) for r in await cur.fetchall()]
+
     async def update_atom_fields(
         self,
         atom_id: int,
@@ -1251,6 +1410,14 @@ class MemoryStore:
             meta = json.loads(g("metadata") or "{}")
         except Exception:
             meta = {}
+        try:
+            emeta = json.loads(g("emotion_meta") or "{}")
+        except Exception:
+            emeta = {}
+        try:
+            nmeta = json.loads(g("nature_meta") or "{}")
+        except Exception:
+            nmeta = {}
         return Atom(
             atom_id=int(g("id", 0) or 0),
             memory_id=int(g("memory_id", 0) or 0),
@@ -1266,6 +1433,7 @@ class MemoryStore:
             nature_evidence=str(g("nature_evidence") or ""),
             nature_by=str(g("nature_by") or ""),
             nature_ver=int(g("nature_ver") or 0),
+            nature_meta=nmeta if isinstance(nmeta, dict) else {},
             who_id=str(g("who_id") or ""),
             who_name=str(g("who_name") or ""),
             person_ids=(_json_list(g("person_ids"))),
@@ -1280,6 +1448,9 @@ class MemoryStore:
             recall_count=int(g("recall_count") or 0),
             valence=float(g("valence") or 0.0),
             arousal=float(g("arousal") or 0.0),
+            emotion=str(g("emotion") or ""),
+            emotion_conf=float(g("emotion_conf") or 0.0),
+            emotion_meta=emeta if isinstance(emeta, dict) else {},
             status=str(g("status") or ""),
             importance=float(g("importance") or 0.5),
             create_time=float(g("create_time") or 0),
@@ -1335,14 +1506,14 @@ class MemoryStore:
         async with self._connect() as db:
             if kind:
                 cur = await db.execute(
-                    "SELECT a.*, t.content, t.importance FROM activations a "
+                    "SELECT a.*, t.content, t.importance, t.metadata, t.layer FROM activations a "
                     "JOIN atoms t ON t.id = a.atom_id "
                     "WHERE a.enabled=1 AND a.kind=? ORDER BY a.spark DESC LIMIT ?",
                     (str(kind), int(limit)),
                 )
             else:
                 cur = await db.execute(
-                    "SELECT a.*, t.content, t.importance FROM activations a "
+                    "SELECT a.*, t.content, t.importance, t.metadata, t.layer FROM activations a "
                     "JOIN atoms t ON t.id = a.atom_id "
                     "WHERE a.enabled=1 ORDER BY a.spark DESC LIMIT ?",
                     (int(limit),),

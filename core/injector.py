@@ -8,25 +8,78 @@
 from __future__ import annotations
 
 import time
+from datetime import date
 from typing import Any
 
 from .models import Atom, AtomStatus
 
 
 def human_age(ts: float, now: float | None = None) -> str:
-    """把时间戳变成「3 天前」这种人话。"""
+    """把时间戳变成「刚刚 / 3 分钟前 / 昨天 / 上个月」这种人话。
+
+    越近说得越细，越远说得越粗——跟人回忆的方式一样。
+    """
     now = now or time.time()
-    delta = max(0.0, now - float(ts or now))
+    ts = float(ts or now)
+    delta = max(0.0, now - ts)
+    if delta < 180:
+        return "刚刚"
     if delta < 3600:
         return f"{max(1, int(delta // 60))} 分钟前"
-    if delta < 86400:
-        return f"{int(delta // 3600)} 小时前"
-    days = int(delta // 86400)
-    if days == 1:
+
+    try:
+        d0 = date.fromtimestamp(ts)
+        d1 = date.fromtimestamp(now)
+        day_diff = (d1 - d0).days
+    except (OSError, OverflowError, ValueError):
+        day_diff = int(delta // 86400)
+
+    if day_diff == 0:
+        if delta < 6 * 3600:
+            return f"{max(1, int(delta // 3600))} 小时前"
+        hour = time.localtime(ts).tm_hour
+        part = (
+            "凌晨" if hour < 6 else "早上" if hour < 11 else "中午"
+            if hour < 13 else "下午" if hour < 18 else "晚上"
+        )
+        return f"今天{part}"
+    if day_diff == 1:
         return "昨天"
-    if days < 30:
-        return f"{days} 天前"
-    return f"{days // 30} 个月前"
+    if day_diff == 2:
+        return "前天"
+    if day_diff < 7:
+        return f"{day_diff} 天前"
+    if day_diff < 15:
+        return "上周"
+    if day_diff < 60:
+        return f"{day_diff // 7} 周前"
+    if day_diff < 365:
+        return f"{day_diff // 30} 个月前"
+    years = day_diff // 365
+    return "去年" if years == 1 else f"{years} 年前"
+
+
+def time_bucket(ts: float, now: float | None = None) -> str:
+    """把时间粗分成几档，用来给记忆分组。"""
+    now = now or time.time()
+    ts = float(ts or now)
+    delta = max(0.0, now - ts)
+    if delta < 300:
+        return "刚刚"
+    try:
+        day_diff = (date.fromtimestamp(now) - date.fromtimestamp(ts)).days
+    except (OSError, OverflowError, ValueError):
+        day_diff = int(delta // 86400)
+    if day_diff == 0:
+        return "今天"
+    if day_diff == 1:
+        return "昨天"
+    if day_diff <= 7:
+        return "前几天"
+    return "更早"
+
+
+TIME_BUCKET_ORDER = ("刚刚", "今天", "昨天", "前几天", "更早")
 
 
 def format_atom(atom: Atom, now: float | None = None) -> str:
@@ -38,10 +91,21 @@ def format_atom(atom: Atom, now: float | None = None) -> str:
     # content 里已经写了「噩壤说…」就别再加一遍发言人
     who = f"{atom.who_name}：" if atom.who_name and not content.startswith(atom.who_name) else ""
     nature = {
-        "joke": "玩笑", "joke_guess": "多半是玩笑", "scold": "真骂",
-        "request": "嘱托", "question": "提问", "emotion": "情绪", "fact": "",
+        "joke": "玩笑", "joke_guess": "多半是玩笑", "scold": "真骂", "blame": "批评",
+        "tease": "调侃", "praise": "夸奖", "request": "嘱托", "promise": "承诺",
+        "question": "提问", "emotion": "情绪", "fact": "",
     }.get(atom.nature or "", "")
-    tag = f"（{nature}）" if nature else ""
+    emo_cn = ""
+    try:
+        emo = str(getattr(atom, "emotion", "") or "")
+        if emo and emo != "neutral":
+            from .emotion import emotion_cn as _emo_cn
+
+            emo_cn = _emo_cn(emo)
+    except Exception:
+        emo_cn = ""
+    parts = [p for p in (nature, emo_cn) if p]
+    tag = f"（{'·'.join(parts)}）" if parts else ""
     return f"- {who}{content}{tag}  — {when}（{age}）"
 
 
@@ -148,9 +212,23 @@ class Injector:
             lines.extend(format_atom(a, now) for a in promises[:3])
         if praise or blame:
             lines.append(f"他对你的态度：夸过 {praise} 次、批评过 {blame} 次")
+        grouped = False
         if extras:
-            lines.append("最近的事：")
-            lines.extend(format_atom(a, now) for a in extras[:5])
+            items = extras[:6]
+            grouped = bool(self.config.get("time_group", True)) and len(items) >= 2
+            if grouped:
+                buckets: dict[str, list[Atom]] = {}
+                for a in items:
+                    buckets.setdefault(time_bucket(a.create_time, now), []).append(a)
+                lines.append("最近的事（按发生时间分组）：")
+                for key in TIME_BUCKET_ORDER:
+                    got = buckets.get(key)
+                    if got:
+                        lines.append(f"〔{key}〕")
+                        lines.extend(format_atom(a, now) for a in got)
+            else:
+                lines.append("最近的事：")
+                lines.extend(format_atom(a, now) for a in items)
 
         tone_block = self._format_tones(
             tones or [], me_name=str(self.config.get("bot_name") or "我")
@@ -163,7 +241,13 @@ class Injector:
             "[你记得的事]\n"
             f"（现在是 {time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}，"
             "下面都发生在过去）\n"
-            "注：下面记忆里的「我」= 你自己，「你」= 正在跟你说话的人；"
+            + (
+                "（按时间分组：「刚刚/今天」是刚发生的，「更早」是以前的；"
+                "别把很久以前的事当成刚发生的）\n"
+                if grouped
+                else ""
+            )
+            + "注：下面记忆里的「我」= 你自己，「你」= 正在跟你说话的人；"
             "用户发来的话里，「我」是用户自己、「你」是你。两边人称别搞反。\n"
         )
         tail = "\n[这些是背景，别机械复述，也别说「我记得」「你说过」；自然用。]"
@@ -176,4 +260,10 @@ class Injector:
         return body
 
 
-__all__ = ["Injector", "format_atom", "human_age"]
+__all__ = [
+    "Injector",
+    "format_atom",
+    "human_age",
+    "time_bucket",
+    "TIME_BUCKET_ORDER",
+]

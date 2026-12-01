@@ -29,6 +29,7 @@
     </header>
 
     <section class="stats" id="stats"></section>
+    <div class="emo-chips" id="emoChips"></div>
 
     <nav class="tabs" id="tabs">
       <button data-tab="memories" class="on">记忆 <em id="cntMem">0</em></button>
@@ -61,8 +62,38 @@
           <option value="request">提问</option>
           <option value="smalltalk">闲聊</option>
         </select>
+        <select id="fEmotion">
+          <option value="">全部情绪</option>
+        </select>
         <input id="fQ" type="search" placeholder="搜内容…" />
         <button class="primary" id="searchBtn">查找</button>
+        <label class="chk" title="定性或情绪置信低于 0.7 的，需要人工看一眼"><input type="checkbox" id="fLow" /> 只看待校准</label>
+        <select id="fOrder" title="排序">
+          <option value="time">按时间（新→旧）</option>
+          <option value="old">按时间（旧→新）</option>
+          <option value="importance">按重要性</option>
+          <option value="access">按最近想起</option>
+        </select>
+        <select id="fSize" title="每页条数">
+          <option value="30">30 条/页</option>
+          <option value="50">50 条/页</option>
+          <option value="100">100 条/页</option>
+        </select>
+        <button class="ghost" id="exportBtn">导出</button>
+      </div>
+      <div class="todo-bar" id="todoBar"></div>
+      <div class="batch-bar" id="batchBar" hidden>
+        <span id="batchInfo">已选 0 条</span>
+        <select id="bStatusSel">
+          <option value="active">改成 生效</option>
+          <option value="candidate">改成 暂存</option>
+          <option value="dormant">改成 待定</option>
+          <option value="archived">改成 归档</option>
+        </select>
+        <button class="primary" id="bStatus">应用</button>
+        <button class="ghost danger" id="bDelete">移入遗忘库</button>
+        <button class="ghost" id="bExport">导出选中</button>
+        <button class="ghost" id="bClear">取消</button>
       </div>
       <div class="list" id="list"></div>
       <nav class="pager" id="pager"></nav>
@@ -141,6 +172,38 @@
           <button class="ghost" id="closeBtn">关闭</button>
         </header>
         <div id="dBody"></div>
+      </div>
+    </div>
+
+    <!-- 导出 -->
+    <div class="detail-mask" id="expMask">
+      <div class="detail">
+        <header>
+          <h2>导出记忆</h2>
+          <button class="ghost" id="expClose">关闭</button>
+        </header>
+        <div class="edit-form">
+          <label class="el">格式</label>
+          <select id="expFormat">
+            <option value="json">JSON（完整字段，可再导入）</option>
+            <option value="csv">CSV（Excel 能直接打开）</option>
+            <option value="md">Markdown（人看着舒服）</option>
+          </select>
+          <label class="el">范围</label>
+          <select id="expScopeSel">
+            <option value="filtered">当前筛选的全部结果</option>
+            <option value="page">只看当前页</option>
+            <option value="picked">只导出勾选的</option>
+          </select>
+          <div class="exp-scope" id="expScope">范围：当前筛选</div>
+          <div class="act-bar">
+            <button class="primary" id="expGen">生成</button>
+            <button class="ghost" id="expCopy">复制</button>
+            <button class="ghost" id="expDl">下载</button>
+          </div>
+          <textarea id="expText" rows="12" readonly placeholder="点「生成」后这里出现内容"></textarea>
+          <div class="op-hint" id="expHint"></div>
+        </div>
       </div>
     </div>
 

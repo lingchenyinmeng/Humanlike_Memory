@@ -722,7 +722,7 @@ class PeopleStore:
         *,
         rel_type: str = "熟人",
         reason: str = "",
-        changed_by: str = "铃光",
+        changed_by: str = "",
         source: str = SOURCE_INFERRED,
     ) -> dict:
         """改「a 对 b 的底色」。改之前的值进 tone_history。

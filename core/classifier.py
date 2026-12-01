@@ -10,7 +10,9 @@ import time
 from typing import Any
 
 from .models import Atom, AtomStatus, MType
-from .nature import apply_history, classify_nature, resolve_nature, to_tier
+from . import names
+from .nature import apply_history, classify_nature, resolve_full, resolve_nature, to_tier
+from .emotion import classify_emotion
 
 # ---------- 关键词表（带权重 + 上下文约束）----------
 # 旧版是「一个词命中就定」，别/去/现在/喜欢/不行 这种日常高频词会把大量陈述带偏。
@@ -20,19 +22,19 @@ from .nature import apply_history, classify_nature, resolve_nature, to_tier
 # (mtype, 权重, 正则)
 _TYPE_RULES: list[tuple[str, float, str]] = [
     # 承诺：我答应/保证/说好 + 对象
-    ("promise", 1.0, r"(?:我|铃光|小光)[^。！？]{0,10}(?:答应|承诺|说好|保证|一定|会)(?:你|他|她|以后|要)"),
+    ("promise", 1.0, r"(?:我|{BOT})[^。！？]{0,10}(?:答应|承诺|说好|保证|一定|会)(?:你|他|她|以后|要)"),
     ("promise", 0.8, r"(?:答应你|答应过你|保证不|承诺过|说好不)"),
     # 夸：对象得是铃光/你/她 + 夸词（不能只是「喜欢某物」）
-    ("praise", 1.0, r"(?:你|铃光|小光|她)[^。！？]{0,10}(?:真|太|挺|好|很|最)*(?:可爱|厉害|聪明|好看|棒|优秀|靠谱|乖|真好|真行)"),
-    ("praise", 0.7, r"(?:夸|表扬|称赞)(?:你|我|铃光|小光)"),
+    ("praise", 1.0, r"(?:你|{BOT}|她)[^。！？]{0,10}(?:真|太|挺|好|很|最)*(?:可爱|厉害|聪明|好看|棒|优秀|靠谱|乖|真好|真行)"),
+    ("praise", 0.7, r"(?:夸|表扬|称赞)(?:你|我|{BOT})"),
     # 骂：对象得是人 + 骂词
-    ("blame", 1.0, r"(?:你|铃光|小光|她)[^。！？]{0,10}(?:蠢|笨|傻|废物|没用|垃圾|白痴|智障|啰嗦|烦人)"),
+    ("blame", 1.0, r"(?:你|{BOT}|她)[^。！？]{0,10}(?:蠢|笨|傻|废物|没用|垃圾|白痴|智障|啰嗦|烦人)"),
     ("blame", 0.75, r"(?:凶你|凶我|骂你|骂我|凶她|骂她)"),
     # 命令：祈使 / 第二人称规矩 / 让我 / 要求 / 教我
     ("command", 1.0, r"(?:让我|要求我|吩咐我|叮嘱我|让我以后|要我)[^。！？]{0,50}"),
     ("command", 0.85, r"(?:要求|规定|吩咐|叮嘱)[^。！？]{0,40}"),
     ("command", 0.8, r"(?:教|指导)我[^。！？]{0,40}"),
-    ("command", 0.9, r"(?:你|铃光|小光)[^。！？]{0,8}(?:以后|每次|记住|别再|不许|不准|必须|要一直|从现在起)"),
+    ("command", 0.9, r"(?:你|{BOT})[^。！？]{0,8}(?:以后|每次|记住|别再|不许|不准|必须|要一直|从现在起)"),
     ("command", 0.8, r"(?:以后|每次)[^。！？]{0,24}(?:别|不许|不准|别再|记得|要一直|必须)"),
     ("command", 0.75, r"^(?:别|不许|不准|不要|去|赶紧|马上)[^。！？]{1,40}"),
     ("command", 0.6, r"(?:记得|别忘了)(?:吃|睡|回|叫|说|带|买)"),
@@ -62,7 +64,10 @@ _SENSITIVE = r"难过|委屈|哭|分手|吵架|家里|身体|病|钱|工资|工�
 
 
 def _has(pattern: str, text: str) -> bool:
-    return bool(re.search(pattern, str(text or "")))
+    try:
+        return bool(re.search(names.fill(pattern), str(text or "")))
+    except re.error:
+        return bool(re.search(pattern, str(text or "")))
 
 
 def classify_type(text: str) -> tuple[str, float]:
@@ -70,6 +75,18 @@ def classify_type(text: str) -> tuple[str, float]:
     t = str(text or "").strip()
     if not t:
         return MType.FACT.value, 0.5
+    # 引号里的是引用/转述，不参与判定（「她说我是笨蛋」不该算骂她）
+    t_clean = re.sub(r'[「『“"][^」』”"]{0,80}[」』”"]', "⟦引⟧", t)
+    t = t_clean or t
+    # 「我没骂你」「别骂了」这类否定，不是在骂
+    if re.search(r"(?:没|不|别|不是|哪有|从没)[^。！？]{0,4}(?:骂|凶)(?:你|我|他|她)", t):
+        return MType.FACT.value, 0.62
+    # 「笨办法」「嘴笨」「小笨蛋」这类亲昵/自嘲，且没有真骂实词
+    if re.search(
+        r"笨办法|笨方法|笨手笨脚|嘴笨|手笨|小笨蛋|小傻瓜|傻笑|装傻|犯傻|笨了点|傻乎乎",
+        t,
+    ) and not re.search(r"傻[逼b屄]|蠢货|废物|垃圾|白痴|智障|没用的东西|恶心", t):
+        return MType.FACT.value, 0.62
     scores: dict[str, float] = {}
     for mtype, weight, pattern in _TYPE_RULES:
         if _has(pattern, t):
@@ -143,7 +160,7 @@ def classify_layer(
     is_owner = bool(owner and who == owner) or bool(
         owner_name and who_name and owner_name in who_name
     )
-    bots = {str(x).strip() for x in (bot_names or []) if str(x).strip()} | {"铃光", "我", "自己"}
+    bots = {str(x).strip() for x in (bot_names or []) if str(x).strip()} | names.BOT_NAMES | {"我", "自己"}
 
     # 名字 → (person_id, 是不是 bot)
     name_to_pid: dict[str, tuple[str, bool]] = {}
@@ -277,8 +294,8 @@ def importance_for(
     base += _SUBTYPE_IMPORTANCE.get(str(subtype or ""), 0.0)
     score = base
     t = str(text or "")
-    # 涉及铃光 / 主人 → 更重
-    if re.search(r"(?:铃光|小光|主人|噩壤|你)", t):
+    # 涉及她 / 主人 → 更重
+    if re.search(rf"(?:{names.bot_alt()}|{names.owner_alt()}|你)", t):
         score += 0.06
     # 强语气 → 更重
     if re.search(r"[!！]{2,}|(?:太|真的|一定|必须|记住|千万)", t):
@@ -353,7 +370,11 @@ _NATURE_AFFECT: dict[str, tuple[float, float]] = {
     "joke": (0.55, 0.65),
     "emotion": (0.20, 0.70),
     "fact": (0.05, 0.30),
+    "question": (0.00, 0.35),
     "request": (0.00, 0.40),
+    "promise": (0.10, 0.40),
+    "tease": (0.35, 0.55),
+    "blame": (-0.35, 0.50),
     "scold": (-0.70, 0.80),
 }
 
@@ -442,8 +463,11 @@ def build_atoms(
         )
         subtype = classify_subtype(mtype, fact, layer=layer)
 
-        # 定性：按 mtype 定基调，正则只细化语气（避免两套规则打架）
-        raw_nature, raw_conf, raw_reason, raw_evidence = resolve_nature(mtype, fact)
+        # 定性：按 mtype 定基调，正则只细化语气（十类 + tone/intensity/target）
+        _nr = resolve_full(mtype, fact)
+        raw_nature, raw_conf = _nr["nature"], _nr["conf"]
+        raw_reason, raw_evidence = _nr["reason"], _nr["evidence"]
+        nature_meta = _nr.get("meta") or {}
         nature, nconf, nsrc = apply_history(raw_nature, raw_conf, history or [])
         final_nature, tier_src, need_ask = to_tier(nature, nconf)
         if nsrc:
@@ -455,6 +479,15 @@ def build_atoms(
         )
 
         _affect = classify_affect(final_nature, fact)
+        # 情绪库判定：主情绪 + 次要 + 强度 + 是谁的
+        _emo = classify_emotion(
+            fact,
+            nature=final_nature,
+            valence=_affect[0],
+            arousal=_affect[1],
+            speaker=f_who_name,
+            target=str((nature_meta or {}).get("target") or ""),
+        )
         atom = Atom(
             memory_id=memory_id,
             content=fact,
@@ -470,6 +503,15 @@ def build_atoms(
             nature_evidence=raw_evidence,
             nature_by=tier_src or "rule",
             nature_ver=0,
+            nature_meta=nature_meta,
+            emotion=str(_emo.get("emotion") or ""),
+            emotion_conf=float(_emo.get("conf") or 0.0),
+            emotion_meta={
+                "secondary": _emo.get("secondary") or [],
+                "intensity": _emo.get("intensity") or 0.0,
+                "who": _emo.get("who") or "",
+                "by": "rule",
+            },
             who_id=f_who_id,
             who_name=f_who_name,
             said_at=float(said_at or now),

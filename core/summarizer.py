@@ -22,7 +22,7 @@ SYSTEM_PROMPT = """你在帮「{bot_name}」整理记忆。下面是刚刚发生
 
 要求：
 1. 用第一人称回顾，但必须写清**谁说了什么**。别人的话不能写成「我」说的。
-   写「噩壤让我别啰嗦」「鲸宝说他今天很困」这种，不要写「我们聊了很多」。
+   写「某人A让我别啰嗦」「某人B说他今天很困」这种，不要写「我们聊了很多」。
 2. 时间：把「今天」「明天」「昨天」这类说法换成具体日期。
    注意「明天」是消息发出那天的**下一天**，不要写成当天。
 3. 区分「明确要求」和「随口一句」：只有带「以后」「每次」「记得」「必须」这类才算正经要求。
@@ -39,7 +39,7 @@ SYSTEM_PROMPT = """你在帮「{bot_name}」整理记忆。下面是刚刚发生
   "importance": 0.5
 }
 
-key_facts 是给后续分类用的，尽量写得像「噩壤说以后回消息别太满」这种一句一事的形式。"""
+key_facts 是给后续分类用的，尽量写得像「某人A说以后回消息别太满」这种一句一事的形式。"""
 
 
 def _fmt_time(ts: float) -> str:
@@ -49,12 +49,13 @@ def _fmt_time(ts: float) -> str:
         return "未知时间"
 
 
-def format_messages(messages: list[dict]) -> str:
+def format_messages(messages: list[dict], *, bot_name: str = "") -> str:
     """把消息列表格式化成给模型看的对话文本。"""
     lines: list[str] = []
+    bot = str(bot_name or "").strip() or "她"
     for msg in messages:
         who = msg.get("sender_name") or msg.get("sender_id") or (
-            "铃光" if msg.get("is_bot") else "某人"
+            bot if msg.get("is_bot") else "某人"
         )
         ts = _fmt_time(msg.get("create_time") or time.time())
         content = str(msg.get("content") or "").strip()
@@ -105,7 +106,7 @@ class Summarizer:
         """总结一段对话。失败返回 None。"""
         if not messages:
             return None
-        text = format_messages(messages)
+        text = format_messages(messages, bot_name=str(self.config.get("bot_name") or ""))
         if len(text) < 20:
             return None
 

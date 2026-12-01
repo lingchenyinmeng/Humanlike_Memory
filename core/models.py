@@ -166,6 +166,8 @@ class Atom:
     nature_by: str = ""
     # 改判次数，改一次 +1，旧值进 atom_nature_history
     nature_ver: int = 0
+    # 定性辅助维度：tone / intensity / target / quoted / negated
+    nature_meta: dict[str, Any] = field(default_factory=dict)
 
     # 来源与上下文
     who_id: str = ""
@@ -199,6 +201,12 @@ class Atom:
     # nature 说的是「这是什么话」，这两个说的是「这句话什么温度」。
     valence: float = 0.0
     arousal: float = 0.0
+
+    # 情绪分类（情绪库）：主情绪 code + 置信 + 附加信息
+    # emotion_meta = {secondary: [...], intensity: 0-1, who: me/owner/other, by: rule/llm/owner}
+    emotion: str = ""
+    emotion_conf: float = 0.0
+    emotion_meta: dict[str, Any] = field(default_factory=dict)
 
     session_id: str = ""
     persona_id: str = ""

@@ -17,6 +17,9 @@ from typing import Any
 from astrbot.api import logger
 from astrbot.api.web import json_response, request
 
+from .emotion import emotion_cn
+from .injector import human_age as _human_age_core
+
 PLUGIN_NAME = "astrbot_plugin_human_like_memory"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 
@@ -51,13 +54,17 @@ LAYER_CN = {
 }
 
 NATURE_CN = {
+    "fact": "陈述",
+    "question": "提问",
+    "request": "嘱托",
+    "promise": "承诺",
+    "praise": "夸奖",
+    "tease": "调侃",
+    "blame": "批评",
+    "scold": "真骂",
+    "emotion": "情绪",
     "joke": "玩笑",
     "joke_guess": "多半是玩笑",
-    "scold": "真骂",
-    "request": "嘱托",
-    "question": "提问",
-    "emotion": "情绪",
-    "fact": "陈述",
 }
 
 SUBTYPE_CN = {
@@ -79,17 +86,7 @@ SUBTYPE_CN = {
 def _human_age(ts: float) -> str:
     if not ts:
         return "未知"
-    delta = max(0.0, time.time() - float(ts))
-    if delta < 60:
-        return "刚刚"
-    if delta < 3600:
-        return f"{int(delta // 60)} 分钟前"
-    if delta < 86400:
-        return f"{int(delta // 3600)} 小时前"
-    days = int(delta // 86400)
-    if days < 30:
-        return f"{days} 天前"
-    return f"{days // 30} 个月前"
+    return _human_age_core(float(ts))
 
 
 def _atom_row(atom) -> dict[str, Any]:
@@ -108,6 +105,11 @@ def _atom_row(atom) -> dict[str, Any]:
         "nature": atom.nature,
         "nature_cn": NATURE_CN.get(atom.nature, atom.nature),
         "nature_conf": round(float(atom.nature_conf or 0), 2),
+        "nature_meta": getattr(atom, "nature_meta", {}) or {},
+        "emotion": getattr(atom, "emotion", "") or "",
+        "emotion_cn": emotion_cn(getattr(atom, "emotion", "") or ""),
+        "emotion_conf": round(float(getattr(atom, "emotion_conf", 0) or 0), 2),
+        "emotion_meta": getattr(atom, "emotion_meta", {}) or {},
         "privacy": atom.privacy,
         "who_id": atom.who_id,
         "who_name": atom.who_name,
@@ -145,6 +147,12 @@ class PageApi:
         register(f"{PAGE_API_PREFIX}/atom", self.get_atom, ["GET"], "HLM atom detail")
         register(f"{PAGE_API_PREFIX}/atom/update", self.update_atom, ["POST"], "HLM atom update")
         register(f"{PAGE_API_PREFIX}/atom/delete", self.delete_atom, ["POST"], "HLM atom delete")
+        register(f"{PAGE_API_PREFIX}/emotions", self.list_emotions, ["GET"], "HLM emotions")
+        register(f"{PAGE_API_PREFIX}/export", self.export_atoms, ["GET"], "HLM export")
+        register(f"{PAGE_API_PREFIX}/atom/reclassify", self.reclassify_atom, ["POST"], "HLM reclassify")
+        register(f"{PAGE_API_PREFIX}/atom/restore", self.restore_atom, ["POST"], "HLM atom restore")
+        register(f"{PAGE_API_PREFIX}/atom/batch", self.batch_atoms, ["POST"], "HLM atom batch")
+        register(f"{PAGE_API_PREFIX}/todos", self.get_todos, ["GET"], "HLM todos")
         register(f"{PAGE_API_PREFIX}/people", self.list_people, ["GET"], "HLM people")
         register(f"{PAGE_API_PREFIX}/person", self.get_person, ["GET"], "HLM person detail")
         register(f"{PAGE_API_PREFIX}/relations", self.list_relations, ["GET"], "HLM relations")
@@ -174,6 +182,14 @@ class PageApi:
                 )
                 by_nature = {str(r[0]): int(r[1]) for r in await cur.fetchall()}
 
+                cur = await db.execute(
+                    "SELECT COALESCE(NULLIF(emotion,''),'(未分类)'), COUNT(*) FROM atoms GROUP BY 1"
+                )
+                by_emotion_raw = {str(r[0]): int(r[1]) for r in await cur.fetchall()}
+                by_emotion = {
+                    (emotion_cn(k) or k): v for k, v in by_emotion_raw.items()
+                }
+
                 cur = await db.execute("SELECT COUNT(*) FROM memories")
                 mem_n = int((await cur.fetchone())[0])
 
@@ -196,6 +212,8 @@ class PageApi:
                         "by_type": by_type,
                         "by_type_cn": {TYPE_CN.get(k, k): v for k, v in by_type.items()},
                         "by_nature": by_nature,
+                        "by_emotion": by_emotion,
+                        "by_emotion_raw": by_emotion_raw,
                         "avg_importance": avg_imp,
                         "semantic": bool(getattr(store, "vector_index", None)),
                     },
@@ -231,18 +249,34 @@ class PageApi:
         if nature:
             where.append("nature = ?")
             params.append(nature)
+        emotion = str(q.get("emotion") or "").strip()
+        if emotion:
+            where.append("emotion = ?")
+            params.append(emotion)
+        low = str(q.get("low") or "").strip()
+        if low in ("1", "true", "yes"):
+            where.append(
+                "(COALESCE(nature_conf,0) < 0.7 OR COALESCE(emotion_conf,0) < 0.7)"
+            )
         if keyword:
             where.append("content LIKE ?")
             params.append(f"%{keyword}%")
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         offset = (page - 1) * size
+        order = str(q.get("order") or "time").strip().lower()
+        order_sql = {
+            "time": "create_time DESC",
+            "importance": "importance DESC, create_time DESC",
+            "access": "last_access DESC, create_time DESC",
+            "old": "create_time ASC",
+        }.get(order, "create_time DESC")
 
         try:
             async with store._connect() as db:
                 cur = await db.execute(f"SELECT COUNT(*) FROM atoms {clause}", params)
                 total = int((await cur.fetchone())[0])
                 cur = await db.execute(
-                    f"SELECT * FROM atoms {clause} ORDER BY create_time DESC LIMIT ? OFFSET ?",
+                    f"SELECT * FROM atoms {clause} ORDER BY {order_sql} LIMIT ? OFFSET ?",
                     [*params, size, offset],
                 )
                 rows = await cur.fetchall()
@@ -263,6 +297,129 @@ class PageApi:
             logger.warning(f"[human_like_mem] 面板列表失败: {e!r}")
             return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
 
+    async def export_atoms(self):
+        """按当前筛选导出记忆：json / csv / markdown。"""
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        q = request.query
+        status = str(q.get("status") or "").strip()
+        mtype = str(q.get("type") or "").strip()
+        nature = str(q.get("nature") or "").strip()
+        emotion = str(q.get("emotion") or "").strip()
+        keyword = str(q.get("q") or "").strip()
+        fmt = str(q.get("format") or "json").strip().lower()
+        ids_raw = str(q.get("ids") or "").strip()
+        try:
+            offset = max(0, int(q.get("offset") or 0))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            limit = min(5000, max(1, int(q.get("limit") or 2000)))
+        except (TypeError, ValueError):
+            limit = 2000
+
+        where: list[str] = []
+        params: list[Any] = []
+        if ids_raw:
+            ids = []
+            for part in ids_raw.split(","):
+                try:
+                    ids.append(int(part.strip()))
+                except (TypeError, ValueError):
+                    continue
+            if not ids:
+                return json_response(
+                    {"status": "error", "message": "没有有效的 id"}, status_code=400
+                )
+            where.append(f"id IN ({','.join('?' * len(ids))})")
+            params.extend(ids)
+        if status:
+            where.append("status = ?")
+            params.append(status)
+        if mtype:
+            where.append("mtype = ?")
+            params.append(mtype)
+        if nature:
+            where.append("nature = ?")
+            params.append(nature)
+        if emotion:
+            where.append("emotion = ?")
+            params.append(emotion)
+        if keyword:
+            where.append("content LIKE ?")
+            params.append(f"%{keyword}%")
+        clause = ("WHERE " + " AND ".join(where)) if where else ""
+        try:
+            async with store._connect() as db:
+                cur = await db.execute(
+                    f"SELECT * FROM atoms {clause} ORDER BY create_time DESC LIMIT ? OFFSET ?",
+                    [*params, limit, offset],
+                )
+                rows = await cur.fetchall()
+            atoms = [store._row_to_atom(r) for r in rows]
+            items = [_atom_row(a) for a in atoms]
+            stamp = time.strftime("%Y%m%d_%H%M")
+            if fmt == "csv":
+                import csv
+                import io
+
+                buf = io.StringIO()
+                w = csv.writer(buf)
+                w.writerow(
+                    ["id", "内容", "状态", "类型", "子类型", "谁对谁", "性质",
+                     "情绪", "情绪归属", "说话人", "重要性", "时间", "会话"]
+                )
+                for a in items:
+                    w.writerow(
+                        [
+                            a["id"], a["content"], a["status_cn"], a["type_cn"],
+                            a.get("subtype_cn") or "", a["layer_cn"], a["nature_cn"],
+                            a.get("emotion_cn") or "",
+                            (a.get("emotion_meta") or {}).get("who") or "",
+                            a.get("who_name") or "", a["importance"],
+                            a["create_text"], a.get("partition_key") or "",
+                        ]
+                    )
+                content = buf.getvalue()
+                filename = f"记忆导出_{stamp}.csv"
+            elif fmt in ("md", "markdown"):
+                lines = [
+                    f"# 记忆导出（{len(items)} 条）",
+                    "",
+                    f"> 导出于 {time.strftime('%Y-%m-%d %H:%M')}",
+                    "",
+                ]
+                for a in items:
+                    emo = a.get("emotion_cn") or ""
+                    who = (a.get("emotion_meta") or {}).get("who") or ""
+                    tags = " · ".join(
+                        x for x in (
+                            a["nature_cn"], (emo + ("/" + who if who else "")) if emo else "",
+                            a["layer_cn"], f"重要性 {a['importance']}",
+                        ) if x
+                    )
+                    lines.append(f"- **#{a['id']}** {a['content']}")
+                    lines.append(f"  - {tags} · {a['create_text']}")
+                content = "\n".join(lines)
+                filename = f"记忆导出_{stamp}.md"
+            else:
+                content = json.dumps(
+                    {"exported_at": time.strftime("%Y-%m-%d %H:%M"), "count": len(items), "items": items},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                filename = f"记忆导出_{stamp}.json"
+            return json_response(
+                {
+                    "status": "ok",
+                    "data": {"content": content, "filename": filename, "count": len(items)},
+                }
+            )
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 导出失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
     async def get_atom(self):
         store = getattr(self.plugin, "store", None)
         if store is None:
@@ -279,7 +436,197 @@ class PageApi:
         data = _atom_row(atom)
         data["context"] = atom.context if isinstance(atom.context, list) else []
         data["metadata"] = atom.metadata if isinstance(atom.metadata, dict) else {}
+        # 「这条记忆为什么存在」：来源会话 + 那次总结的摘要
+        try:
+            async with store._connect() as db:
+                cur = await db.execute(
+                    "SELECT summary, topics, participants, session_id, create_time, is_group "
+                    "FROM memories WHERE id = ?",
+                    (int(atom.memory_id or 0),),
+                )
+                m = await cur.fetchone()
+            if m is not None:
+                data["memory_summary"] = str(m["summary"] or "")
+                data["memory_topics"] = str(m["topics"] or "[]")
+                data["memory_participants"] = str(m["participants"] or "[]")
+                data["session_id"] = str(m["session_id"] or "")
+                data["memory_is_group"] = bool(m["is_group"] or 0)
+                data["memory_time"] = (
+                    time.strftime("%Y-%m-%d %H:%M", time.localtime(float(m["create_time"] or 0)))
+                    if m["create_time"]
+                    else ""
+                )
+        except Exception:
+            pass
         return json_response({"status": "ok", "data": data})
+
+    async def reclassify_atom(self):
+        """单条重判：只让模型重判这一条（性质 + 情绪）。"""
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        body = await request.json({}) or {}
+        try:
+            aid = int(body.get("atom_id") or 0)
+        except (TypeError, ValueError):
+            aid = 0
+        if not aid:
+            return json_response({"status": "error", "message": "缺少 atom_id"}, status_code=400)
+        atom = await store.get_atom(aid)
+        if atom is None:
+            return json_response({"status": "error", "message": "没找到这条记忆"}, status_code=404)
+        try:
+            provider = self.plugin.context.get_using_provider()
+        except Exception:
+            provider = None
+        if provider is None:
+            return json_response({"status": "error", "message": "没有可用的模型"}, status_code=503)
+
+        nature_list = (
+            "fact 陈述 / question 提问 / request 嘱托 / promise 承诺 / praise 夸奖 / "
+            "tease 调侃（善意地损） / blame 批评（指出问题） / scold 真骂（脏字攻击） / "
+            "emotion 情绪 / joke 玩笑"
+        )
+        emotion_list = (
+            "joy 快乐 / excitement 兴奋 / contentment 满足 / affection 温暖 / amusement 好笑 / "
+            "pride 得意 / relief 安心 / gratitude 感激 / hope 期待 / sadness 悲伤 / "
+            "loneliness 孤独 / disappointment 失落 / hurt 委屈 / guilt 愧疚 / shame 羞耻 / "
+            "regret 后悔 / missing 想念 / anger 愤怒 / annoyance 烦躁 / resentment 怨气 / "
+            "jealousy 嫉妒 / contempt 不屑 / fear 恐惧 / anxiety 焦虑 / worry 担心 / "
+            "insecurity 不安 / surprise 惊讶 / confusion 困惑 / disgust 厌恶 / fatigue 疲惫 / "
+            "calm 平静 / boredom 无聊 / embarrassment 尴尬 / shyness 害羞 / tenderness 心疼 / "
+            "curiosity 好奇 / nostalgia 怀念 / admiration 钦佩 / sympathy 同情 / neutral 中性"
+        )
+        prompt = (
+            "给下面这条记忆判「性质」和「情绪」，只输出一个 JSON 对象，不要解释。\n"
+            f"nature 只能取：{nature_list}。\n"
+            f"emotion 只能取：{emotion_list}。\n"
+            "emotion_who 是谁的情绪：me（她自己）/ owner（主人）/ other（别人）。\n"
+            "intensity 强度 0-1。\n"
+            '格式：{"nature":"tease","emotion":"hurt","emotion_who":"me","intensity":0.4}\n\n'
+            f"记忆：{str(atom.content or '')[:300]}"
+        )
+        try:
+            resp = await provider.text_chat(prompt=prompt, contexts=[])
+            raw = str(getattr(resp, "completion_text", "") or "")
+            i, j = raw.find("{"), raw.rfind("}")
+            obj = json.loads(raw[i : j + 1]) if i >= 0 and j > i else {}
+            nature = str(obj.get("nature") or "").strip()
+            emotion = str(obj.get("emotion") or "").strip()
+            who = str(obj.get("emotion_who") or "").strip() or "other"
+            try:
+                intensity = float(obj.get("intensity") or 0.4)
+            except (TypeError, ValueError):
+                intensity = 0.4
+            if nature:
+                await store.update_nature(aid, nature, reason="面板单条重判", changed_by="owner")
+            if emotion:
+                await store.set_emotion(
+                    aid, emotion, 0.8,
+                    {"who": who, "intensity": max(0.0, min(1.0, intensity)), "by": "llm"},
+                )
+            fresh = await store.get_atom(aid)
+            return json_response(
+                {"status": "ok", "data": _atom_row(fresh) if fresh else {}, "message": "已重判"}
+            )
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 单条重判失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+    async def restore_atom(self):
+        """撤销删除 / 从遗忘库捞回来。"""
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        body = await request.json({}) or {}
+        try:
+            aid = int(body.get("atom_id") or 0)
+        except (TypeError, ValueError):
+            aid = 0
+        status = str(body.get("status") or "active").strip()
+        if status not in ("active", "candidate", "dormant", "archived"):
+            status = "active"
+        if not aid:
+            return json_response({"status": "error", "message": "缺少 atom_id"}, status_code=400)
+        try:
+            ok = await store.update_atom_fields(aid, status=status)
+            return json_response(
+                {"status": "ok" if ok else "error", "message": "" if ok else "没找到这条记忆"}
+            )
+        except Exception as e:
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+    async def batch_atoms(self):
+        """批量：改状态 / 软删 / 恢复。"""
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        body = await request.json({}) or {}
+        ids = body.get("ids") or []
+        action = str(body.get("action") or "status").strip()
+        status = str(body.get("status") or "active").strip()
+        if status not in ("active", "candidate", "dormant", "archived"):
+            status = "active"
+        if not isinstance(ids, list) or not ids:
+            return json_response({"status": "error", "message": "没有选中记忆"}, status_code=400)
+        done = 0
+        try:
+            for raw in ids[:500]:
+                try:
+                    aid = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if action == "delete":
+                    ok = await store.update_atom_fields(aid, status="archived")
+                elif action == "restore":
+                    ok = await store.update_atom_fields(aid, status="active")
+                elif action == "hard_delete":
+                    ok = await store.delete_atom(aid)
+                else:
+                    ok = await store.update_atom_fields(aid, status=status)
+                if ok:
+                    done += 1
+            return json_response({"status": "ok", "data": {"done": done}})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 批量操作失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+    async def get_todos(self):
+        """面板顶部的待办数字。"""
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        out = {"calibrate": 0, "ask_owner": 0, "activations": 0, "dormant": 0, "archived": 0}
+        try:
+            async with store._connect() as db:
+                async def one(sql: str, params=()) -> int:
+                    cur = await db.execute(sql, params)
+                    row = await cur.fetchone()
+                    return int((row or [0])[0] or 0)
+
+                out["calibrate"] = await one(
+                    "SELECT COUNT(*) FROM atoms WHERE status IN ('active','candidate') "
+                    "AND (COALESCE(nature_conf,0) < 0.7 OR COALESCE(emotion_conf,0) < 0.7)"
+                )
+                out["ask_owner"] = await one(
+                    "SELECT COUNT(*) FROM atoms WHERE "
+                    "json_extract(metadata, '$.ask_owner') = 1 "
+                    "AND COALESCE(json_extract(metadata, '$.asked_owner'), 0) = 0"
+                )
+                out["dormant"] = await one(
+                    "SELECT COUNT(*) FROM atoms WHERE status = 'dormant'"
+                )
+                out["archived"] = await one(
+                    "SELECT COUNT(*) FROM atoms WHERE status = 'archived'"
+                )
+                out["activations"] = await one(
+                    "SELECT COUNT(*) FROM activations WHERE enabled = 1"
+                )
+            return json_response({"status": "ok", "data": out})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 待办统计失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
 
     async def update_atom(self):
         store = getattr(self.plugin, "store", None)
@@ -319,9 +666,29 @@ class PageApi:
         if not aid:
             return json_response({"status": "error", "message": "缺少 atom_id"}, status_code=400)
         try:
+            soft = bool(body.get("soft", True))
+            if soft:
+                atom = await store.get_atom(aid)
+                if atom is None:
+                    return json_response(
+                        {"status": "error", "message": "没找到这条记忆"}, status_code=404
+                    )
+                prev = str(atom.status or "active")
+                ok = await store.update_atom_fields(aid, status="archived")
+                return json_response(
+                    {
+                        "status": "ok" if ok else "error",
+                        "message": "",
+                        "data": {"soft": True, "prev_status": prev},
+                    }
+                )
             ok = await store.delete_atom(aid)
             return json_response(
-                {"status": "ok" if ok else "error", "message": "" if ok else "没找到这条记忆"}
+                {
+                    "status": "ok" if ok else "error",
+                    "message": "" if ok else "没找到这条记忆",
+                    "data": {"soft": False},
+                }
             )
         except Exception as e:
             logger.warning(f"[human_like_mem] 删记忆失败: {e!r}")
@@ -672,6 +1039,19 @@ class PageApi:
             logger.warning(f"[human_like_mem] 保存配置失败: {e!r}")
             return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
         return json_response({"status": "ok", "data": {"changed": changed}})
+
+    async def list_emotions(self):
+        """情绪库 + 分布。"""
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        try:
+            items = await store.emotion_lib_all()
+            stats = await store.emotion_stats()
+            return json_response({"status": "ok", "data": {"items": items, "stats": stats}})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 读情绪库失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
 
     async def list_activations(self):
         store = getattr(self.plugin, "store", None)
