@@ -176,7 +176,7 @@
 AstrBot 面板 → **插件** → **安装插件** → 粘贴仓库地址：
 
 ```
-https://github.com/lingchenyinmeng/astrbot_plugin_human_like_memory
+https://github.com/lingchenyinmeng/Humanlike_Memory
 ```
 
 装完点**重载插件**（或重启 AstrBot）。
@@ -185,7 +185,7 @@ https://github.com/lingchenyinmeng/astrbot_plugin_human_like_memory
 
 ```bash
 cd /path/to/AstrBot/data/plugins
-git clone https://github.com/lingchenyinmeng/astrbot_plugin_human_like_memory.git
+git clone https://github.com/lingchenyinmeng/Humanlike_Memory.git
 ```
 
 然后重启 AstrBot（**新插件必须重启才会被扫描，重载不生效**）。
