@@ -25,8 +25,8 @@ class TestAtomRoundTrip(unittest.TestCase):
     """写进去再读出来，所有字段都要在。"""
 
     def test_all_fields_survive(self):
-        from astrbot_plugin_human_like_memory.core.models import Atom
-        from astrbot_plugin_human_like_memory.core.store import MemoryStore
+        from Humanlike_Memory.core.models import Atom
+        from Humanlike_Memory.core.store import MemoryStore
 
         async def run():
             tmp = os.path.join(tempfile.gettempdir(), "hlm_roundtrip_test.db")
@@ -67,7 +67,7 @@ class TestAtomRoundTrip(unittest.TestCase):
 
     def test_atom_accepts_new_kwargs(self):
         """构造函数直接收不到就会炸——这是最便宜的守门。"""
-        from astrbot_plugin_human_like_memory.core.models import Atom
+        from Humanlike_Memory.core.models import Atom
 
         a = Atom(
             content="x",
@@ -82,8 +82,8 @@ class TestAtomRoundTrip(unittest.TestCase):
 
     def test_touch_extends_expiry(self):
         """被想起要续命——`touch` 以前只更新 last_access。"""
-        from astrbot_plugin_human_like_memory.core.models import Atom
-        from astrbot_plugin_human_like_memory.core.store import MemoryStore
+        from Humanlike_Memory.core.models import Atom
+        from Humanlike_Memory.core.store import MemoryStore
 
         async def run():
             tmp = os.path.join(tempfile.gettempdir(), "hlm_touch_test.db")

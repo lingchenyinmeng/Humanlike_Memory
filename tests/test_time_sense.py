@@ -12,7 +12,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.dirname(ROOT))
 sys.path.insert(0, ROOT)
 
-from astrbot_plugin_human_like_memory.core.injector import human_age, time_bucket  # noqa: E402
+from Humanlike_Memory.core.injector import human_age, time_bucket  # noqa: E402
 
 NOW = datetime(2026, 6, 15, 20, 0, 0).timestamp()
 

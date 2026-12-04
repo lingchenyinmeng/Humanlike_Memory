@@ -1,7 +1,7 @@
 """面板后端 API。
 
 页面在 views/dashboard/，通过 AstrBot 的 plugin view 机制加载，
-调这里的接口拿数据。路由前缀 /astrbot_plugin_human_like_memory/page。
+调这里的接口拿数据。路由前缀 /Humanlike_Memory/page。
 
 三个接口：
   GET  stats   统计（总数、各状态、各类型、各性质）
@@ -21,7 +21,17 @@ from .emotion import emotion_cn
 from .injector import human_age as _human_age_core
 from .levels import level_cn as _level_cn
 
-PLUGIN_NAME = "astrbot_plugin_human_like_memory"
+def _fmt_ts(ts: Any) -> str:
+    try:
+        t = float(ts or 0)
+    except (TypeError, ValueError):
+        return "-"
+    if t <= 0:
+        return "-"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+
+
+PLUGIN_NAME = "Humanlike_Memory"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 
 STATUS_CN = {
@@ -170,6 +180,18 @@ class PageApi:
         register(f"{PAGE_API_PREFIX}/config", self.save_config, ["POST"], "HLM config save")
         register(f"{PAGE_API_PREFIX}/activations", self.list_activations, ["GET"], "HLM activations")
         register(f"{PAGE_API_PREFIX}/activation", self.set_activation, ["POST"], "HLM activation")
+        # 人物卡：称呼 / 身份 / 习惯
+        register(f"{PAGE_API_PREFIX}/persons", self.list_persons, ["GET"], "HLM person cards")
+        register(f"{PAGE_API_PREFIX}/person/update", self.update_person, ["POST"], "HLM person upsert")
+        register(f"{PAGE_API_PREFIX}/person/alias", self.person_alias, ["POST"], "HLM person alias")
+        register(f"{PAGE_API_PREFIX}/person/delete", self.delete_person, ["POST"], "HLM person delete")
+        # 知识库
+        register(f"{PAGE_API_PREFIX}/knowledge", self.list_knowledge, ["GET"], "HLM knowledge")
+        register(f"{PAGE_API_PREFIX}/knowledge/delete", self.delete_knowledge, ["POST"], "HLM knowledge delete")
+        # 我不知道
+        register(f"{PAGE_API_PREFIX}/unknowns", self.list_unknowns, ["GET"], "HLM unknowns")
+        register(f"{PAGE_API_PREFIX}/unknown/resolve", self.resolve_unknown, ["POST"], "HLM unknown resolve")
+        register(f"{PAGE_API_PREFIX}/unknown/delete", self.delete_unknown, ["POST"], "HLM unknown delete")
 
     # ---------- 接口 ----------
 
@@ -1123,6 +1145,231 @@ class PageApi:
             return json_response({"status": "ok"})
         except Exception as e:
             logger.warning(f"[human_like_mem] 改活化失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+
+    # ---------- 人物卡 ----------
+
+    async def list_persons(self):
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        try:
+            cards = await store.list_person_cards(100)
+            items = []
+            for c in cards:
+                items.append(
+                    {
+                        "key": c["person_key"],
+                        "name": c["name"],
+                        "aliases": c["aliases"],
+                        "relation": c["relation"],
+                        "habits": c["habits"],
+                        "notes": c["notes"],
+                        "updated_text": _fmt_ts(c.get("updated_at")),
+                    }
+                )
+            return json_response({"status": "ok", "data": {"items": items}})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 人物卡列表失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+    async def update_person(self):
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        body = await request.json({}) or {}
+        key = str(body.get("person_key") or body.get("name") or "").strip()
+        if not key:
+            return json_response({"status": "error", "message": "缺少名字"}, status_code=400)
+        habits = body.get("habits")
+        if isinstance(habits, str) and habits.strip():
+            # 允许「作息: 七点上班；饮食: 爱吃辣」这种手填格式
+            parsed: dict = {}
+            for seg in habits.replace("\n", "；").split("；"):
+                seg = seg.strip()
+                if not seg:
+                    continue
+                k, sep, v = seg.partition(":")
+                if not sep:
+                    k, sep, v = seg.partition("：")
+                if sep and k.strip() and v.strip():
+                    parsed[k.strip()] = v.strip()
+            habits = parsed
+        try:
+            await store.upsert_person_card(
+                key,
+                name=str(body.get("name") or key),
+                aliases=body.get("aliases") or [],
+                relation=body.get("relation") if body.get("relation") is not None else None,
+                habits=habits if isinstance(habits, dict) else None,
+                notes=body.get("notes") if body.get("notes") is not None else None,
+                source="panel",
+            )
+            return json_response({"status": "ok", "data": {"person_key": key}})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 人物卡保存失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+    async def person_alias(self):
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        body = await request.json({}) or {}
+        key = str(body.get("person_key") or "").strip()
+        alias = str(body.get("alias") or "").strip()
+        if not key or not alias:
+            return json_response({"status": "error", "message": "缺少 person_key 或 alias"}, status_code=400)
+        try:
+            if str(body.get("action") or "add") == "remove":
+                await store.remove_alias(key, alias)
+            else:
+                await store.upsert_person_card(
+                    key,
+                    aliases=[{"text": alias, "kind": str(body.get("kind") or "外号")}],
+                    source="panel",
+                )
+            return json_response({"status": "ok"})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 改称呼失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+    async def delete_person(self):
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        body = await request.json({}) or {}
+        key = str(body.get("person_key") or "").strip()
+        if not key:
+            return json_response({"status": "error", "message": "缺少 person_key"}, status_code=400)
+        try:
+            ok = await store.delete_person_card(key)
+            return json_response({"status": "ok" if ok else "error", "message": "" if ok else "没找到"})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 删人物卡失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+    # ---------- 知识库 ----------
+
+    async def list_knowledge(self):
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        try:
+            limit = max(1, min(200, int(request.query.get("limit") or 50)))
+            offset = max(0, int(request.query.get("offset") or 0))
+            kind = str(request.query.get("kind") or "").strip()
+        except (TypeError, ValueError):
+            limit, offset, kind = 50, 0, ""
+        try:
+            rows = await store.recent_knowledge(500)
+            if kind:
+                rows = [r for r in rows if str(r.get("category") or "") == kind]
+            # recent_knowledge 是倒序，这里再按 kind 过滤后切片
+            rows.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
+            total = len(rows)
+            page = rows[offset: offset + limit]
+            items = []
+            for r in page:
+                items.append(
+                    {
+                        "id": r.get("id"),
+                        "category": r.get("category") or "common",
+                        "subject": r.get("subject") or "",
+                        "content": r.get("content") or "",
+                        "source": r.get("source") or "",
+                        "created_text": _fmt_ts(r.get("created_at")),
+                        "use_count": r.get("use_count") or 0,
+                        "mention_count": r.get("mention_count") or 0,
+                        "depth": r.get("depth") or 0,
+                        "confidence": float(r.get("confidence") or 0),
+                    }
+                )
+            return json_response({"status": "ok", "data": {"items": items, "total": total}})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 知识列表失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+    async def delete_knowledge(self):
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        body = await request.json({}) or {}
+        try:
+            kid = int(body.get("id") or 0)
+        except (TypeError, ValueError):
+            kid = 0
+        if not kid:
+            return json_response({"status": "error", "message": "缺少 id"}, status_code=400)
+        try:
+            ok = await store.delete_knowledge(kid)
+            return json_response({"status": "ok" if ok else "error", "message": "" if ok else "没找到"})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 删知识失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+
+    # ---------- 我不知道 ----------
+
+    async def list_unknowns(self):
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        try:
+            status = str(request.query.get("status") or "open").strip()
+            limit = max(1, min(200, int(request.query.get("limit") or 50)))
+        except (TypeError, ValueError):
+            status, limit = "open", 50
+        try:
+            rows = await store.list_unknowns(status=status, limit=limit)
+            items = []
+            for r in rows:
+                items.append(
+                    {
+                        "id": r.get("id"),
+                        "topic": r.get("topic") or "",
+                        "asked_count": int(r.get("asked_count") or 0),
+                        "source": r.get("source") or "",
+                        "status": r.get("status") or "",
+                        "note": r.get("note") or "",
+                        "last_text": _fmt_ts(r.get("last_asked_at")),
+                    }
+                )
+            return json_response(
+                {"status": "ok", "data": {"items": items, "total": len(items)}}
+            )
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 不知道列表失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+    async def resolve_unknown(self):
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        body = await request.json({}) or {}
+        topic = str(body.get("topic") or "").strip()
+        if not topic:
+            return json_response({"status": "error", "message": "缺少 topic"}, status_code=400)
+        try:
+            ok = await store.resolve_unknown(topic)
+            return json_response({"status": "ok" if ok else "error", "message": "" if ok else "没找到"})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 标记已学会失败: {e!r}")
+            return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
+
+    async def delete_unknown(self):
+        store = getattr(self.plugin, "store", None)
+        if store is None:
+            return json_response({"status": "error", "message": "插件还没初始化"}, status_code=503)
+        body = await request.json({}) or {}
+        topic = str(body.get("topic") or "").strip()
+        if not topic:
+            return json_response({"status": "error", "message": "缺少 topic"}, status_code=400)
+        try:
+            ok = await store.delete_unknown(topic)
+            return json_response({"status": "ok" if ok else "error", "message": "" if ok else "没找到"})
+        except Exception as e:
+            logger.warning(f"[human_like_mem] 删不知道失败: {e!r}")
             return json_response({"status": "error", "message": str(e)[:200]}, status_code=500)
 
 

@@ -24,18 +24,18 @@ class TestTraitClamp(unittest.TestCase):
     """大五单次最多动 4 分——人格是慢变量。"""
 
     def test_clamp_up(self):
-        from astrbot_plugin_human_like_personality.core.synthesizer import _blend
+        from Humanlike_Personality.core.synthesizer import _blend
 
         # 想从 50 猛的跳到 100，只能到 54
         self.assertEqual(_blend(50, 100), 54)
 
     def test_clamp_down(self):
-        from astrbot_plugin_human_like_personality.core.synthesizer import _blend
+        from Humanlike_Personality.core.synthesizer import _blend
 
         self.assertEqual(_blend(50, 0), 46)
 
     def test_small_change_passes(self):
-        from astrbot_plugin_human_like_personality.core.synthesizer import _blend
+        from Humanlike_Personality.core.synthesizer import _blend
 
         # 60 → 62 这种小步，按 0.75/0.25 混合后仍在 ±4 内
         v = _blend(60, 62)
@@ -43,7 +43,7 @@ class TestTraitClamp(unittest.TestCase):
         self.assertLessEqual(v, 64)
 
     def test_bounds(self):
-        from astrbot_plugin_human_like_personality.core.synthesizer import _blend
+        from Humanlike_Personality.core.synthesizer import _blend
 
         for old in (0, 50, 100):
             for new in (0, 50, 100):
@@ -56,8 +56,8 @@ class TestCoreLock(unittest.TestCase):
     """核心层锁死后，自动演化不许改。"""
 
     def test_locked_core_survives(self):
-        from astrbot_plugin_human_like_personality.core.model import Core
-        from astrbot_plugin_human_like_personality.core.synthesizer import apply_response
+        from Humanlike_Personality.core.model import Core
+        from Humanlike_Personality.core.synthesizer import apply_response
 
         old = Core(
             boundaries=["不记别人的隐私"],
@@ -76,7 +76,7 @@ class TestCoreLock(unittest.TestCase):
             narrative = ""
 
             def __init__(self):
-                from astrbot_plugin_human_like_personality.core.model import (
+                from Humanlike_Personality.core.model import (
                     Adaptations, BigFive, Gestalt, Schema,
                 )
 
@@ -107,7 +107,7 @@ class TestDriftGuard(unittest.TestCase):
     """叙事剧变要拦下来。"""
 
     def _sim(self, a, b):
-        from astrbot_plugin_human_like_personality.main import (
+        from Humanlike_Personality.main import (
             HumanLikePersonality,
         )
 
@@ -131,7 +131,7 @@ class TestEvidenceWeights(unittest.TestCase):
     """证据分层的权重必须有序：亲历 > 查到 > 听说 > 推测 > 想象。"""
 
     def test_order(self):
-        from astrbot_plugin_human_like_memory.core.models import (
+        from Humanlike_Memory.core.models import (
             EVIDENCE_WEIGHT,
         )
 
@@ -141,7 +141,7 @@ class TestEvidenceWeights(unittest.TestCase):
         self.assertGreater(EVIDENCE_WEIGHT["推测"], EVIDENCE_WEIGHT["想象"])
 
     def test_all_in_range(self):
-        from astrbot_plugin_human_like_memory.core.models import (
+        from Humanlike_Memory.core.models import (
             EVIDENCE_WEIGHT,
         )
 
@@ -154,21 +154,21 @@ class TestDecayFormula(unittest.TestCase):
     """遗忘曲线：重要的衰减慢，被想起会回血。"""
 
     def test_important_decays_slower(self):
-        from astrbot_plugin_human_like_memory.core.decay import strength
+        from Humanlike_Memory.core.decay import strength
 
         low = strength(importance=0.3, hours=24, recalls=0)
         high = strength(importance=0.9, hours=24, recalls=0)
         self.assertGreater(high, low)
 
     def test_recall_restores(self):
-        from astrbot_plugin_human_like_memory.core.decay import strength
+        from Humanlike_Memory.core.decay import strength
 
         cold = strength(importance=0.6, hours=72, recalls=0)
         hot = strength(importance=0.6, hours=72, recalls=5)
         self.assertGreater(hot, cold)
 
     def test_monotonic_in_time(self):
-        from astrbot_plugin_human_like_memory.core.decay import strength
+        from Humanlike_Memory.core.decay import strength
 
         a = strength(importance=0.7, hours=1, recalls=0)
         b = strength(importance=0.7, hours=100, recalls=0)
@@ -179,10 +179,10 @@ class TestStoreRoundTrip(unittest.TestCase):
     """人格库能存能读，core 列不丢。"""
 
     def test_roundtrip(self):
-        from astrbot_plugin_human_like_personality.core.model import (
+        from Humanlike_Personality.core.model import (
             Core, Personality,
         )
-        from astrbot_plugin_human_like_personality.core.store import (
+        from Humanlike_Personality.core.store import (
             PersonalityStore,
         )
 

@@ -20,7 +20,7 @@ sys.path.insert(0, ROOT)
 
 class TestNature(unittest.TestCase):
     def _n(self, text):
-        from astrbot_plugin_human_like_memory.core.nature import classify_raw
+        from Humanlike_Memory.core.nature import classify_raw
 
         return classify_raw(text)
 
@@ -77,12 +77,12 @@ class TestNature(unittest.TestCase):
 
 class TestEmotion(unittest.TestCase):
     def _e(self, text, nature="", target=""):
-        from astrbot_plugin_human_like_memory.core.emotion import classify_emotion
+        from Humanlike_Memory.core.emotion import classify_emotion
 
         return classify_emotion(text, nature=nature, target=target, speaker="噩壤")
 
     def test_lib_size(self):
-        from astrbot_plugin_human_like_memory.core.emotion import EMOTIONS
+        from Humanlike_Memory.core.emotion import EMOTIONS
 
         self.assertGreaterEqual(len(EMOTIONS), 40)
 

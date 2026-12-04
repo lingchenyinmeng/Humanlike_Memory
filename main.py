@@ -30,9 +30,14 @@ from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .core import activation
+from .core import selfcheck
+from .core.params import SCOPE_MEMORY, ParamStore
+from .core import params as params_mod
+
+params_specs = params_mod.SPECS
 from .core import classifier as classifier_mod
 from .core.classifier import build_atoms, extract_context, infer_fact_speaker
-from .core.emotion import classify_emotion
+from .core.emotion import classify_emotion, has_emotion_evidence
 from .core.nature import resolve_full
 from .core.conversation import ConversationStore
 from .core import injector as injector_mod
@@ -50,12 +55,15 @@ class LingguangMemory(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.conf = config
-        self.data_dir = str(StarTools.get_data_dir("astrbot_plugin_human_like_memory"))
+        self.data_dir = str(StarTools.get_data_dir("Humanlike_Memory"))
         os.makedirs(self.data_dir, exist_ok=True)
         self.memory_db = os.path.join(self.data_dir, "memory.db")
         self.conv_db = os.path.join(self.data_dir, "conversations.db")
 
         self.store: MemoryStore | None = None
+        self.params = ParamStore(self.data_dir, SCOPE_MEMORY)
+        self._eff_params: dict = {}
+        self._params_ts = 0.0
         self.conv: ConversationStore | None = None
         self.summarizer: Summarizer | None = None
         self.injector: Injector | None = None
@@ -78,10 +86,39 @@ class LingguangMemory(Star):
 
     # ---------- 配置 ----------
 
+    def _eff(self, key: str, default):
+        """实际生效值：共享参数 > 配置 > 默认。"""
+        try:
+            if key in self._eff_params:
+                return self._eff_params[key]
+        except Exception:
+            pass
+        return self.conf.get(key, default)
+
+    async def _refresh_params(self) -> None:
+        try:
+            self._eff_params = await self.params.all_effective(
+                {
+                    "inject_max_chars": self.conf.get("inject_max_chars", 1500),
+                    "recall_top_k": self.conf.get("recall_top_k", 8),
+                    "hot_memory_count": self.conf.get("hot_memory_count", 3),
+                    "archive_keep_days": self.conf.get("archive_keep_days", 180),
+                    "staging_ttl_hours": self.conf.get("staging_ttl_hours", 48),
+                    "ttl_scale": self.conf.get("ttl_scale", 1.0),
+                }
+            )
+            self._params_ts = time.time()
+            if self.store is not None:
+                self.store.config = self._cfg()
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 读共享参数失败: {e!r}")
+
     def _cfg(self) -> dict:
         return {
+            "archive_keep_days": float(self._eff("archive_keep_days", 180) or 180),
+            "ttl_scale": float(self._eff("ttl_scale", 1.0) or 1.0),
             "staging_enabled": bool(self.conf.get("staging_enabled", True)),
-            "staging_ttl_hours": float(self.conf.get("staging_ttl_hours", 48) or 48),
+            "staging_ttl_hours": float(self._eff("staging_ttl_hours", 48) or 48),
             "staging_similarity_threshold": float(
                 self.conf.get("staging_similarity_threshold", 0.85) or 0.85
             ),
@@ -139,6 +176,10 @@ class LingguangMemory(Star):
     async def initialize(self) -> None:
         self.store = MemoryStore(self.memory_db, self._cfg())
         await self.store.initialize()
+        try:
+            await self._refresh_params()
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 初始化共享参数失败: {e!r}")
         # 名字配置：各模块的正则从这里取，不写死具体角色
         try:
             from .core import names as _names
@@ -158,6 +199,10 @@ class LingguangMemory(Star):
         await self.conv.initialize()
         self.summarizer = Summarizer(self.context, self._cfg())
         self.injector = Injector(self._cfg())
+        try:
+            activation.set_monthly_hint(bool(self.conf.get("monthly_date_hint", True)))
+        except Exception:
+            pass
         # 短期未完成线索（和 atoms 同一个库，独立表）
         self.cues = CueStore(self.memory_db)
         await self.cues.initialize()
@@ -713,7 +758,7 @@ class LingguangMemory(Star):
             "nature 只能取：fact 陈述 / question 提问 / request 嘱托 / promise 承诺 / "
             "praise 夸奖 / tease 调侃（善意地损） / blame 批评（指出问题） / "
             "scold 真骂（脏字攻击） / emotion 情绪 / joke 玩笑。\n"
-            "emotion 只能取：" + "、".join(
+            "emotion 只能取下面之一（**默认 neutral 中性**）：" + "、".join(
                 f"{e}" for e in (
                     "joy 快乐", "excitement 兴奋", "contentment 满足", "affection 温暖",
                     "amusement 好笑", "pride 得意", "relief 安心", "gratitude 感激", "hope 期待",
@@ -727,11 +772,19 @@ class LingguangMemory(Star):
                     "neutral 中性",
                 )
             ) + "。\n"
+            "情绪怎么判（最重要，别判多了）：\n"
+            "- **默认 neutral**。只有这句话里真的有人把情绪表现出来（情绪词、感叹、骂人、撒娇、哭腔、笑）才标别的；\n"
+            "- 只是陈述事实、提要求、传话、记约定 → neutral，哪怕事情本身让人烦、让人担心；\n"
+            "- 不要按处境替人推测情绪：「他要上十小时班」≠ 疲惫，「她要求改图」≠ 烦躁；\n"
+            "- 强度低、拿不准 → neutral。\n"
+            "ev：从原文里原样摘 1~6 个字，必须是表现情绪的那几个字，且能在原文里一字不差找到；"
+            "neutral 时给空字符串 \"\"。\n"
             f"emotion_who 是谁的情绪：me（{str(self.conf.get('bot_name') or '她自己')}）/ owner（主人）/ other（别人）。\n"
             "intensity 强度 0-1。\n"
             "level 这条有多重要，0~5：0 不可忘 / 1 随口一句 / 2 细节 / 3 平常事实 / "
             "4 在意的事 / 5 关键。拿不准就按 3。\n"
-            '输出：[{"id":123,"nature":"tease","emotion":"hurt","emotion_who":"me","intensity":0.4,"level":2}]\n\n'
+            '输出：[{"id":123,"nature":"tease","emotion":"hurt","ev":"委屈死了",'
+            '"emotion_who":"me","intensity":0.4,"level":2}]\n\n'
             f"记忆：\n{lines}"
         )
         try:
@@ -766,6 +819,19 @@ class LingguangMemory(Star):
                 emotion = str(item.get("emotion") or "").strip()
                 who = str(item.get("emotion_who") or "").strip()
                 intensity = float(item.get("intensity") or 0.4)
+                # 守卫：模型标了非中性，但原文里既找不到情绪词、也摘不出证据 → 拉回中性
+                content = str(r["content"] or "")
+                ev = str(item.get("ev") or "").strip()
+                guarded = False
+                if emotion and emotion != "neutral":
+                    proven = has_emotion_evidence(content, emotion) or (
+                        bool(ev) and ev in content
+                    )
+                    if not proven:
+                        emotion = "neutral"
+                        intensity = 0.0
+                        who = ""
+                        guarded = True
                 if nature:
                     await self.store.update_nature(
                         aid, nature, reason="模型兜底判定", changed_by="llm"
@@ -774,8 +840,12 @@ class LingguangMemory(Star):
                     await self.store.set_emotion(
                         aid,
                         emotion,
-                        0.75,
-                        {"who": who or "other", "intensity": intensity, "by": "llm"},
+                        0.55 if guarded else 0.75,
+                        {
+                            "who": who or "other",
+                            "intensity": intensity,
+                            "by": "llm-guard" if guarded else "llm",
+                        },
                     )
                 # 模型也参与定档（level_by=llm，之后规则不再覆盖）
                 try:
@@ -1987,7 +2057,7 @@ class LingguangMemory(Star):
         try:
             base = os.path.dirname(self.data_dir)
             p = os.path.join(
-                base, "astrbot_plugin_human_like_personality", "personality.db"
+                base, "Humanlike_Personality", "personality.db"
             )
             if os.path.isfile(p):
                 return p
@@ -2000,7 +2070,7 @@ class LingguangMemory(Star):
                 here = os.path.dirname(here)
                 p = os.path.join(
                     here, "data", "plugin_data",
-                    "astrbot_plugin_human_like_personality", "personality.db",
+                    "Humanlike_Personality", "personality.db",
                 )
                 if os.path.isfile(p):
                     return p
@@ -2102,11 +2172,111 @@ class LingguangMemory(Star):
     # ---------- 注入 ----------
 
     @filter.on_llm_request()
+    def _format_knowledge(self, rows: list[dict]) -> str:
+        """知识块：短、可读、不占太多字数。"""
+        if not rows:
+            return ""
+        try:
+            max_chars = int(self.conf.get("knowledge_inject_chars", 200) or 200)
+        except (TypeError, ValueError):
+            max_chars = 200
+        label = {"subject": "学科", "person": "某人", "common": "常识", "skill": "技能"}
+        lines: list[str] = []
+        used = 0
+        for r in rows:
+            text = str(r.get("content") or "").strip()
+            if not text:
+                continue
+            tag = label.get(str(r.get("category") or ""), "")
+            subject = str(r.get("subject") or "").strip()
+            is_person = str(r.get("category") or "") == "person"
+            head = f"{subject}·" if (is_person and subject and not text.startswith(subject)) else ""
+            line = f"- {head}{text}" + (f"（{tag}）" if tag and not head else "")
+            if used + len(line) > max_chars:
+                break
+            lines.append(line)
+            used += len(line) + 1
+        if not lines:
+            return ""
+        return (
+            "[你知道的]\n" + "\n".join(lines)
+            + "\n（这些是你学到的；用得上就自然用，别说「我学过」「资料上说」）"
+        )
+
+    def _format_person_cards(self, cards: list[dict]) -> str:
+        """人物卡块：这个人怎么称呼、什么身份、什么习惯。"""
+        if not cards:
+            return ""
+        try:
+            max_chars = int(self.conf.get("person_cards_inject_chars", 120) or 120)
+        except (TypeError, ValueError):
+            max_chars = 120
+        label = {"爱称": "爱称", "外号": "外号", "别称": "别称", "简称": "简称"}
+        lines: list[str] = []
+        used = 0
+        for c in cards:
+            name = str(c.get("name") or c.get("person_key") or "").strip()
+            if not name:
+                continue
+            bits = [name]
+            aliases = c.get("aliases") or []
+            if aliases:
+                shown = "、".join(
+                    str(a.get("text") or "") for a in aliases[:4] if a.get("text")
+                )
+                if shown:
+                    bits.append(f"叫：{shown}")
+            relation = str(c.get("relation") or "").strip()
+            if relation:
+                bits.append(relation)
+            habits = c.get("habits") or {}
+            if isinstance(habits, dict) and habits:
+                h = "；".join(
+                    f"{k}：{str(v)[:30]}" for k, v in list(habits.items())[:2]
+                )
+                if h:
+                    bits.append(h)
+            line = "- " + "｜".join(bits)
+            if used + len(line) > max_chars:
+                break
+            lines.append(line)
+            used += len(line) + 1
+        if not lines:
+            return ""
+        return (
+            "[关于这些人]\n" + "\n".join(lines)
+            + "\n（这是你对他的称呼和了解；喊法按你平时的习惯来，别叫错）"
+        )
+
+    def _format_unknowns(self, rows: list[dict]) -> str:
+        """「我拿不准的」：被反复问到但还没学会的东西。"""
+        if not rows:
+            return ""
+        lines: list[str] = []
+        for r in rows[:4]:
+            topic = str(r.get("topic") or "").strip()
+            if not topic:
+                continue
+            n = int(r.get("asked_count") or 0)
+            lines.append(f"- {topic}（被问过 {n} 次，我还没学会）")
+        if not lines:
+            return ""
+        return (
+            "[我拿不准的]\n" + "\n".join(lines)
+            + "\n（不知道就说不知道；有印象但没把握就说大概；别编。)"
+        )
+
     async def _inject(self, event: AstrMessageEvent, req: ProviderRequest):
         if self.store is None or self.injector is None:
             return
         if not bool(self.conf.get("inject_enabled", True)):
             return
+        # 共享受限参数 60 秒刷一次（别家插件可能刚改过）
+        if time.time() - self._params_ts > 60:
+            try:
+                await self._refresh_params()
+            except Exception:
+                pass
         try:
             is_group = "GroupMessage" in str(event.unified_msg_origin or "")
             query = str(getattr(event, "message_str", "") or "").strip()
@@ -2115,11 +2285,11 @@ class LingguangMemory(Star):
             rel = self._fast_relevance(event, query)
             is_full = (not is_group) or rel in ("direct", "mention")
             hot_n = (
-                int(self.conf.get("hot_memory_count", 3) or 3)
+                int(self._eff("hot_memory_count", 3) or 3)
                 if is_full
                 else int(self.conf.get("unrelated_hot_count", 2) or 2)
             )
-            cold_n = int(self.conf.get("recall_top_k", 8) or 8)
+            cold_n = int(self._eff("recall_top_k", 8) or 8)
 
             # 注入游标：上几轮贴过的别再贴，冷却期内的也跳过
             session_key = str(event.unified_msg_origin or "")
@@ -2174,10 +2344,21 @@ class LingguangMemory(Star):
                 merged,
                 is_group=is_group,
                 owner_id=self.owner_id,
-                max_chars=int(self.conf.get("inject_max_chars", 1500) or 1500),
+                max_chars=int(self._eff("inject_max_chars", 1500) or 1500),
                 tones=tones,
                 total_atoms=await self._total_atoms_cached(),
             )
+            # 统一的「我」：跟人格/学习插件用同一份自我模型
+            if bool(self.conf.get("self_inject_enabled", True)):
+                try:
+                    from .core import self_model as self_mod
+
+                    me = await self_mod.read_self(self.data_dir)
+                    head = self_mod.header(me, suffix="下面是我记得的事：")
+                    if head:
+                        text = (head + "\n" + text) if text else head
+                except Exception as e:
+                    logger.debug(f"[human_like_mem] 自我模型注入失败: {e!r}")
             # 记下这一轮真贴了哪几条：下一轮别再贴同样的
             if dedup_on:
                 rendered = [
@@ -2229,6 +2410,61 @@ class LingguangMemory(Star):
                     text = (text + "\n" + spark_text) if text else spark_text
             except Exception as e:
                 logger.debug(f"[human_like_mem] 热活化失败: {e!r}")
+            # 知识库：学科常识 / 某个人的习惯性格（跟事件记忆分开）
+            try:
+                if bool(self.conf.get("knowledge_enabled", True)):
+                    krows = await self.store.search_knowledge(
+                        query, limit=int(self.conf.get("knowledge_inject_count", 2) or 2)
+                    )
+                    kblock = self._format_knowledge(krows)
+                    if kblock:
+                        text = (text + "\n" + kblock) if text else kblock
+                        kids = [int(r["id"]) for r in krows if r.get("id")]
+                        await self.store.touch_knowledge(kids)
+                        # 这条知识又在聊天里冒出来了 → 频率 +1
+                        await self.store.bump_knowledge_mention(kids)
+            except Exception as e:
+                logger.debug(f"[human_like_mem] 知识注入失败: {e!r}")
+            # 人物卡：提到谁就把「怎么称呼他 / 什么身份 / 什么习惯」带上
+            try:
+                if bool(self.conf.get("person_cards_enabled", True)):
+                    cards = await self.store.match_person_cards(query, limit=2)
+                    pblock = self._format_person_cards(cards)
+                    if pblock:
+                        text = (text + "\n" + pblock) if text else pblock
+            except Exception as e:
+                logger.debug(f"[human_like_mem] 人物卡注入失败: {e!r}")
+            # 我拿不准的：被反复问过但还没学会的
+            try:
+                if bool(self.conf.get("unknown_enabled", True)):
+                    urows = await self.store.list_unknowns(
+                        limit=max(1, int(self.conf.get("unknown_inject_count", 2) or 2) * 3)
+                    )
+                    urows = [r for r in urows if int(r.get("asked_count") or 0) >= 2]
+                    ublock = self._format_unknowns(urows[: int(self.conf.get("unknown_inject_count", 2) or 2)])
+                    if ublock:
+                        text = (text + "\n" + ublock) if text else ublock
+            except Exception as e:
+                logger.debug(f"[human_like_mem] 拿不准注入失败: {e!r}")
+            # 工具自识：让她知道自己手上有哪些工具
+            try:
+                if bool(self.conf.get("tools_inject_enabled", True)):
+                    tline = self._tools_line()
+                    if tline:
+                        text = (text + "\n" + tline) if text else tline
+            except Exception as e:
+                logger.debug(f"[human_like_mem] 工具自识注入失败: {e!r}")
+            # 精准边界：问句才自检，把握不高才提醒（放最后，临近回答）
+            try:
+                judge_on = bool(self.conf.get("judge_enabled", True))
+                only_q = bool(self.conf.get("judge_only_questions", True))
+                if judge_on and query and (not only_q or selfcheck.looks_like_question(query)):
+                    judge = await self._judge_knowledge(query)
+                    boundary = self._format_boundary(judge) if judge else ""
+                    if boundary:
+                        text = (text + "\n" + boundary) if text else boundary
+            except Exception as e:
+                logger.debug(f"[human_like_mem] 边界提醒失败: {e!r}")
             if text:
                 # TextPart 在 astrbot.core.agent.message，不在 core.message.components
                 from astrbot.core.agent.message import TextPart
@@ -2307,6 +2543,30 @@ class LingguangMemory(Star):
 
     # ---------- 工具 ----------
 
+    def _recall_line(self, atom, *, is_group: bool) -> str:
+        """一条记忆 → 给人看的一行：换人称 + 标日期（跟注入用的同一套规则）。"""
+        try:
+            from .core.injector import format_atom
+
+            line = format_atom(
+                atom, is_group=is_group, normalize=True, date_hint=True
+            )
+            if line.startswith("- "):
+                line = line[2:]
+            # 私聊且是主人相关的记忆：「他」八成指主人，换成「你」，省得她对着人说「他」
+            if not is_group and bool(self.conf.get("recall_pronoun_to_you", True)):
+                try:
+                    if int(getattr(atom, "with_owner", 0) or 0):
+                        import re as _re
+
+                        line = _re.sub(r"(?<!其)他(?!们)", "你", line)
+                except (TypeError, ValueError):
+                    pass
+            return f"- (#{int(getattr(atom, 'atom_id', 0) or 0)}) {line}"
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 格式化回忆失败: {e!r}")
+            return f"- (#{int(getattr(atom, 'atom_id', 0) or 0)}) {atom.content} — {human_age(atom.create_time)}"
+
     @filter.llm_tool(name="recall_memory")
     async def recall_memory(self, event: AstrMessageEvent, query: str = "", limit: int = 5):
         '''查自己的长期记忆。主人问「你记得…」「我们之前说过…」时用。
@@ -2320,12 +2580,17 @@ class LingguangMemory(Star):
         q = str(query or getattr(event, "message_str", "") or "").strip()
         atoms = await self.store.search_atoms(q, limit=max(1, min(20, int(limit or 5))))
         if not atoms:
+            # 想不起来 = 可能真不知道：记下来，学习系统会去补
+            try:
+                if bool(self.conf.get("unknown_enabled", True)):
+                    await self.store.record_unknown(q, source="recall", note="想回忆但没想起来")
+            except Exception:
+                pass
             return "没想起来相关的。"
+        is_group = "GroupMessage" in str(event.unified_msg_origin or "")
         lines = ["想起来这些："]
         for a in atoms:
-            tag = f"[{a.nature}]" if a.nature else ""
-            when = human_age(a.create_time)
-            lines.append(f"- ({a.atom_id}) {a.content} {tag} — {when}")
+            lines.append(self._recall_line(a, is_group=is_group))
             await self.store.touch(a.atom_id)
         return "\n".join(lines)
 
@@ -2355,12 +2620,29 @@ class LingguangMemory(Star):
             return "翻原文的时候出错了。"
         if not msgs:
             return "没翻到相关的原文。"
+        is_group = "GroupMessage" in str(event.unified_msg_origin or "")
         lines = []
         for m in msgs:
             ts = float(m.get("create_time") or 0)
             t = time.strftime("%m-%d %H:%M", time.localtime(ts))
+            raw = str(m.get("content") or "")[:200]
+            try:
+                from .core.injector import normalize_text
+
+                raw = normalize_text(raw, is_group=is_group)
+            except Exception:
+                pass
             who = "我" if m.get("is_bot") else (m.get("sender_name") or m.get("sender_id") or "?")
-            lines.append(f"[{t}·{human_age(ts)}] {who}：{str(m.get('content') or '')[:200]}")
+            if m.get("is_bot"):
+                who = "我"
+            elif who not in ("我", "你", "主人"):
+                try:
+                    from .core.injector import normalize_text
+
+                    who = normalize_text(who, is_group=is_group)
+                except Exception:
+                    pass
+            lines.append(f"[{t}·{human_age(ts)}] {who}：{raw}")
         return "\n".join(lines)
 
     @filter.llm_tool(name="remember_this")
@@ -2595,6 +2877,413 @@ class LingguangMemory(Star):
         except Exception as e:
             logger.warning(f"[human_like_mem] how_i_feel_about 失败: {e!r}")
             return "查感受的时候出错了。"
+
+    @filter.llm_tool(name="person_card")
+    async def person_card(self, event: AstrMessageEvent, name: str = ""):
+        '''查一个人的称呼（外号 / 别称 / 爱称）、身份和习惯。
+
+        主人问「我平时怎么喊他」「他有什么习惯」「某人的外号是什么」时用。
+
+        Args:
+            name(string): 名字、外号或爱称
+        '''
+        if self.store is None:
+            return "还没准备好。"
+        key = str(name or "").strip()
+        if not key:
+            return "要查谁？"
+        try:
+            card = await self.store.get_person_card(key)
+            if card is None:
+                hits = await self.store.match_person_cards(key, limit=1)
+                card = hits[0] if hits else None
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 查人物卡失败: {e!r}")
+            return "查人物卡的时候出错了。"
+        if card is None:
+            return f"我还不认识 {key}。"
+        parts = [str(card.get("name") or key)]
+        aliases = card.get("aliases") or []
+        if aliases:
+            parts.append(
+                "叫法：" + "、".join(f"{a['text']}({a.get('kind') or '外号'})" for a in aliases[:8])
+            )
+        if card.get("relation"):
+            parts.append(f"身份：{card['relation']}")
+        habits = card.get("habits") or {}
+        if isinstance(habits, dict) and habits:
+            parts.append("习惯：" + "；".join(f"{k}：{v}" for k, v in habits.items()))
+        if card.get("notes"):
+            parts.append(str(card["notes"]))
+        return "；".join(parts)
+
+    def _learning_db(self) -> str:
+        """学习插件的库（只读）。没装就空。"""
+        try:
+            cand = os.path.join(
+                os.path.dirname(self.data_dir),
+                "Humanlike_Learning",
+                "learning.db",
+            )
+            return cand if os.path.exists(cand) else ""
+        except Exception:
+            return ""
+
+    async def _collect_evidence(self, question: str) -> list[dict]:
+        """把这个问题的所有家底摆出来：记忆 / 知识 / 学过的。"""
+        evidence: list[dict] = []
+        try:
+            for a in await self.store.search_atoms(question, limit=3):
+                evidence.append(
+                    {
+                        "kind": "记忆",
+                        "text": f"{str(a.content)[:110]}（{human_age(a.create_time)}）",
+                    }
+                )
+        except Exception:
+            pass
+        try:
+            for r in await self.store.search_knowledge(question, limit=3):
+                evidence.append(
+                    {"kind": "知识", "text": f"{str(r.get('content') or '')[:140]}"}
+                )
+        except Exception:
+            pass
+        # 她学过的：按字面重合度挑，别硬塞
+        try:
+            lp = self._learning_db()
+            if lp:
+                chars = {c for c in question if "\u4e00" <= c <= "\u9fff"}
+                uri = f"file:{lp.replace(os.sep, '/')}?mode=ro"
+                async with aiosqlite.connect(uri, uri=True) as db:
+                    cur = await db.execute(
+                        "SELECT topic, content FROM learnings ORDER BY id DESC LIMIT 200"
+                    )
+                    for topic, content in await cur.fetchall():
+                        t = str(topic or "")
+                        if not t:
+                            continue
+                        overlap = len(chars & {c for c in t if "\u4e00" <= c <= "\u9fff"})
+                        if overlap >= 2:
+                            evidence.append(
+                                {"kind": "学过", "text": f"{t[:60]}：{str(content or '')[:80]}"}
+                            )
+                        if len(evidence) >= 8:
+                            break
+        except Exception:
+            pass
+        return evidence[:8]
+
+    async def _judge_knowledge(self, question: str) -> dict:
+        """问模型：这个问题你到底知不知道。带缓存，失败返回 {}。"""
+        if self.store is None:
+            return {}
+        if not bool(self.conf.get("judge_enabled", True)):
+            return {}
+        q = str(question or "").strip()
+        if not q:
+            return {}
+        now = time.time()
+        cache: dict = getattr(self, "_judge_cache", None) or {}
+        self._judge_cache = cache
+        key = q[:120]
+        hit = cache.get(key)
+        if hit and now - float(hit[0]) < float(self.conf.get("judge_cache_sec", 600) or 600):
+            return hit[1]
+        try:
+            provider = self.context.get_using_provider()
+        except Exception:
+            provider = None
+        if provider is None:
+            return {}
+        evidence = await self._collect_evidence(q)
+        sys_p, user_p = selfcheck.build_judge_prompt(
+            q, evidence, bot_name=str(self.conf.get("bot_name") or "我")
+        )
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(prompt=user_p, system_prompt=sys_p, contexts=[]),
+                timeout=float(self.conf.get("judge_timeout", 30) or 30),
+            )
+            raw = str(getattr(resp, "completion_text", "") or "")
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 知识自检失败: {e!r}")
+            return {}
+        got = selfcheck.parse_judge(raw)
+        if not got:
+            logger.debug(f"[human_like_mem] 自检结果解析失败: {raw[:100]}")
+            return {}
+        got["evidence_n"] = len(evidence)
+        cache[key] = (now, got)
+        if len(cache) > 200:
+            self._judge_cache = dict(list(cache.items())[-100:])
+        # 真不知道才记账：这是模型判的，不是关键词猜的
+        if float(got.get("p") or 0) < selfcheck.MAYBE_AT:
+            try:
+                await self.store.record_unknown(
+                    q,
+                    source="judge",
+                    note=str(got.get("reason") or "")[:200],
+                    confidence=float(got.get("p") or 0),
+                    missing=str(got.get("missing") or ""),
+                    judge="llm",
+                )
+                if bool(self.conf.get("learn_on_unknown", True)):
+                    await self._request_learn(
+                        q, str(got.get("missing") or got.get("reason") or "")[:200]
+                    )
+            except Exception:
+                pass
+        return got
+
+    async def _request_learn(self, topic: str, reason: str = "") -> None:
+        """把「她不知道」写进学习插件的待办，让它 30 秒内看见。"""
+        try:
+            cand = os.path.join(
+                os.path.dirname(self.data_dir),
+                "Humanlike_Learning",
+                "learning.db",
+            )
+            if not os.path.exists(cand):
+                return
+            t = str(topic or "").strip()[:120]
+            if not t:
+                return
+            async with aiosqlite.connect(cand, timeout=8) as db:
+                await db.execute("PRAGMA busy_timeout = 5000")
+                await db.execute(
+                    "CREATE TABLE IF NOT EXISTS learn_requests ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, "
+                    "reason TEXT DEFAULT '', status TEXT DEFAULT 'pending', "
+                    "created_at REAL NOT NULL, handled_at REAL DEFAULT 0)"
+                )
+                await db.execute(
+                    "INSERT INTO learn_requests(topic, reason, status, created_at) "
+                    "VALUES (?, ?, 'pending', ?)",
+                    (t, str(reason or "")[:200], time.time()),
+                )
+                await db.commit()
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 递学习请求失败: {e!r}")
+
+    # ---------- 工具自识 / 跨插件参数 ----------
+
+    def _tools_summary(self, limit: int = 12, query: str = "") -> tuple[int, list[str]]:
+        """她手上有什么工具（名字 + 一句话）。"""
+        try:
+            full = self.context.get_llm_tool_manager().get_full_tool_set()
+        except Exception:
+            return 0, []
+        tools = list(getattr(full, "tools", []) or [])
+        items = []
+        for t in tools:
+            name = str(getattr(t, "name", "") or "")
+            desc = str(getattr(t, "description", "") or "").strip().replace("\n", " ")
+            if not name:
+                continue
+            if query and query not in name and query not in desc:
+                continue
+            items.append(f"{name}（{desc[:24]}）" if desc else name)
+        return len(tools), items[:limit]
+
+    def _tools_line(self) -> str:
+        total, items = self._tools_summary(limit=10)
+        if not total:
+            return ""
+        return (
+            f"[你手上的工具] 一共 {total} 个，比如：{('、'.join(items))}……\n"
+            "（要查东西、要动手时自己调，不用先问主人；也可以直接说「我去查查」。）"
+        )
+
+    @staticmethod
+    def _fmt_param_value(value) -> str:
+        try:
+            if isinstance(value, float):
+                return f"{value:g}"
+        except Exception:
+            pass
+        return str(value)
+
+    def _format_boundary(self, judge: dict) -> str:
+        """把自检结果写成一句行为约束（把握高就不写）。"""
+        try:
+            p = float(judge.get("p") or 0)
+        except (TypeError, ValueError):
+            return ""
+        if p >= selfcheck.KNOW_AT:
+            return ""
+        reason = str(judge.get("reason") or "").strip()
+        missing = str(judge.get("missing") or "").strip()
+        if p >= selfcheck.MAYBE_AT:
+            text = f"[说之前先掂量] 你只有大概印象（把握 {p:.2f}）"
+            if reason:
+                text += f"：{reason}"
+            return text + "。别把话说死，细节拿不准就别补。"
+        text = f"[说之前先掂量] 这个问题你其实不知道（把握 {p:.2f}）"
+        if reason:
+            text += f"：{reason}"
+        if missing:
+            text += f"；缺的是：{missing}"
+        return text + "。不知道就说不知道，别编；可以说「我没学过这个」，也可以说「回头我去查查」。"
+
+    @filter.llm_tool(name="my_tools")
+    async def my_tools(self, event: AstrMessageEvent, query: str = ""):
+        '''看看自己手上有哪些工具能用（要查东西/动手之前先看一眼）。
+
+        Args:
+            query(string): 想找哪类工具，留空看全部
+        '''
+        total, items = self._tools_summary(limit=40, query=str(query or "").strip())
+        if not total:
+            return "现在没有可用工具。"
+        if not items:
+            return f"一共 {total} 个工具，但没找到跟「{query}」相关的。"
+        return f"我手上有 {total} 个工具，相关的有：\n" + "\n".join(f"- {x}" for x in items)
+
+    @filter.llm_tool(name="set_plugin_param")
+    async def set_plugin_param(
+        self,
+        event: AstrMessageEvent,
+        plugin: str = "",
+        key: str = "",
+        value: str = "",
+        reason: str = "",
+    ):
+        '''调整别的插件（或者自己）的运行参数，比如把记忆的遗忘速度调慢。
+
+        Args:
+            plugin(string): memory / personality / learning
+            key(string): 参数名，比如 ttl_scale（越大忘得越慢）、recall_top_k
+            value(string): 新值，数字或 true/false
+            reason(string): 为什么要调（会记下来）
+        '''
+        scope = str(plugin or "").strip().lower()
+        alias = {
+            "记忆": "memory", "memory": "memory",
+            "人格": "personality", "personality": "personality",
+            "学习": "learning", "learning": "learning",
+        }
+        scope = alias.get(scope, scope)
+        if scope not in ("memory", "personality", "learning"):
+            return "只能调 memory / personality / learning 这三个。"
+        k = str(key or "").strip()
+        if not k:
+            return "要调哪个参数？"
+        raw = str(value or "").strip()
+        try:
+            parsed = json.loads(raw) if raw.lower() in ("true", "false") else float(raw)
+            if raw.lower() in ("true", "false"):
+                parsed = raw.lower() == "true"
+        except Exception:
+            parsed = raw
+        try:
+            store = self.params if scope == "memory" else ParamStore(self.data_dir, scope)
+            ok, msg, actual = await store.set(
+                k, parsed, by="self", reason=str(reason or "")[:200]
+            )
+            if not ok:
+                specs = params_specs.get(scope) or {}
+                return f"改不了：{msg}。可调的有：{', '.join(specs) or '（空）'}"
+            if scope == "memory":
+                await self._refresh_params()
+            return f"改好了：{scope}.{k} = {self._fmt_param_value(actual)}"
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 改参数失败: {e!r}")
+            return "改参数的时候出错了。"
+
+    @filter.llm_tool(name="do_i_know")
+    async def do_i_know(self, event: AstrMessageEvent, topic: str = ""):
+        '''查自己到底知不知道某件事（三档：知道 / 大概 / 不知道）。
+
+        主人问「你知道吗」「你了解吗」，或者你不确定自己有没有把握时用。
+
+        Args:
+            topic(string): 要判断的话题
+        '''
+        if self.store is None:
+            return "记忆还没准备好。"
+        q = str(topic or "").strip()
+        if not q:
+            return "要判断什么？"
+        # 先让模型对着证据判一次（准）
+        judge = await self._judge_knowledge(q)
+        if judge:
+            p = float(judge.get("p") or 0)
+            label = str(judge.get("label") or "")
+            reason = str(judge.get("reason") or "").strip()
+            missing = str(judge.get("missing") or "").strip()
+            tail = f"（把握 {p:.2f}）"
+            if reason:
+                tail += f"：{reason}"
+            if p >= selfcheck.KNOW_AT:
+                return f"知道{tail}"
+            if p >= selfcheck.MAYBE_AT:
+                return f"大概知道{tail}。说的时候我会说「大概」，不把细节说死。"
+            extra = f"缺的是：{missing}" if missing else "我得去学一下。"
+            return f"不知道{tail}。{extra}"
+        # 自检不可用时的退路：按检索条数粗判（不如模型准）
+        atoms = []
+        rows = []
+        try:
+            atoms = await self.store.search_atoms(q, limit=3)
+        except Exception:
+            atoms = []
+        try:
+            rows = await self.store.search_knowledge(q, limit=3)
+        except Exception:
+            rows = []
+        sure = [r for r in rows if float(r.get("confidence") or 0) >= 0.6]
+        if sure or len(atoms) >= 2:
+            evidence = []
+            if sure:
+                evidence.append("知识库里有「" + str(sure[0].get("content") or "")[:40] + "」")
+            if atoms:
+                evidence.append(f"记忆里有 {len(atoms)} 条相关")
+            return "知道。" + "；".join(evidence)
+        if atoms or rows:
+            evidence = []
+            if rows:
+                evidence.append("知识库里有点印象（把握不高）")
+            if atoms:
+                evidence.append(f"记忆里只有 {len(atoms)} 条")
+            return "大概知道。" + "；".join(evidence) + "。要说的话我会说「大概」，别当成确定的事。"
+        try:
+            await self.store.record_unknown(q, source="tool", note="她查过，答不上来")
+        except Exception:
+            pass
+        return f"不知道。「{q}」我没学过、也没记过相关的事。我记下来了，回头去学。"
+
+    @filter.llm_tool(name="recall_knowledge")
+    async def recall_knowledge(self, event: AstrMessageEvent, query: str = "", limit: int = 3):
+        '''查自己学过的知识（学科常识、某个人的习惯性格、技能）。
+
+        Args:
+            query(string): 想查什么，比如「猫为什么喜欢纸箱」「主人的习惯」
+            limit(number): 最多几条，默认 3
+        '''
+        if self.store is None:
+            return "知识库还没准备好。"
+        q = str(query or "").strip()
+        try:
+            rows = await self.store.search_knowledge(q, limit=max(1, min(8, int(limit or 3))))
+        except Exception:
+            return "翻不到知识。"
+        if not rows:
+            try:
+                if bool(self.conf.get("unknown_enabled", True)):
+                    await self.store.record_unknown(q, source="knowledge", note="查知识库没查到")
+            except Exception:
+                pass
+            return "这个我没学过。"
+        label = {"subject": "学科", "person": "某人", "common": "常识", "skill": "技能"}
+        out = ["我学到的："]
+        for r in rows:
+            tag = label.get(str(r.get("category") or ""), "")
+            out.append(
+                f"- {str(r.get('content') or '')[:100]}"
+                + (f"（{tag}）" if tag else "")
+            )
+        return "\n".join(out)
 
     @filter.llm_tool(name="memory_status")
     async def memory_status(self, event: AstrMessageEvent):

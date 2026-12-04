@@ -11,7 +11,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.dirname(ROOT))
 sys.path.insert(0, ROOT)
 
-from astrbot_plugin_human_like_memory.core.classifier import split_fact_speakers  # noqa: E402
+from Humanlike_Memory.core.classifier import split_fact_speakers  # noqa: E402
 
 NAMES = {"噩壤": ("3022774897", "噩壤"), "鲸宝": ("123", "鲸宝")}
 BOTS = {"铃光", "小光"}

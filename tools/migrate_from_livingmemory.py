@@ -31,9 +31,9 @@ PLUGIN_ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.dirname(PLUGIN_ROOT))
 sys.path.insert(0, PLUGIN_ROOT)
 
-from astrbot_plugin_human_like_memory.core.conversation import ConversationStore  # noqa: E402
-from astrbot_plugin_human_like_memory.core.models import Atom, Memory  # noqa: E402
-from astrbot_plugin_human_like_memory.core.store import MemoryStore  # noqa: E402
+from Humanlike_Memory.core.conversation import ConversationStore  # noqa: E402
+from Humanlike_Memory.core.models import Atom, Memory  # noqa: E402
+from Humanlike_Memory.core.store import MemoryStore  # noqa: E402
 
 
 def _looks_like_data_dir(p: str) -> bool:
@@ -119,7 +119,7 @@ def default_dbs() -> tuple[str | None, str | None]:
         data_dir, "plugin_data", "astrbot_plugin_livingmemory", "livingmemory.db"
     )
     new = os.path.join(
-        data_dir, "plugin_data", "astrbot_plugin_human_like_memory", "memory.db"
+        data_dir, "plugin_data", "Humanlike_Memory", "memory.db"
     )
     return old, new
 
@@ -218,7 +218,7 @@ def read_old_atoms(old_db: str) -> list[dict]:
 
 def classify_missing(atom: dict) -> dict:
     """旧原子缺的分类字段用新规则补上。"""
-    from astrbot_plugin_human_like_memory.core.classifier import (
+    from Humanlike_Memory.core.classifier import (
         classify_layer,
         classify_subtype,
         classify_type,
@@ -404,7 +404,7 @@ def main() -> None:
         print("[迁移] 没能自动找到 AstrBot 的 data 目录。")
         print("       请手动指定：")
         print("         --old <AstrBot/data/plugin_data/astrbot_plugin_livingmemory/livingmemory.db>")
-        print("         --new <AstrBot/data/plugin_data/astrbot_plugin_human_like_memory/memory.db>")
+        print("         --new <AstrBot/data/plugin_data/Humanlike_Memory/memory.db>")
         print("       或者设环境变量 ASTRBOT_DATA_DIR 指向 AstrBot 的 data 目录。")
         raise SystemExit(2)
 

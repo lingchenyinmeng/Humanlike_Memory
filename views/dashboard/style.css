@@ -291,3 +291,21 @@ mark { background: rgba(251,191,36,.35); color: var(--text); border-radius: 3px;
 }
 .emo-chip b { color: var(--text); }
 .emo-chip:hover { border-color: var(--purple); color: var(--text); }
+/* ===== 人物卡 / 知识库 ===== */
+.person-cards { display: flex; flex-direction: column; gap: 10px; }
+.person-card { background: var(--panel2, rgba(255,255,255,.03)); border: 1px solid var(--line, rgba(255,255,255,.08)); border-radius: 10px; padding: 10px 12px; }
+.person-top { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.person-top .pc-del { margin-left: auto; }
+.alias-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }
+.alias-chip { display: inline-flex; align-items: center; gap: 4px; background: rgba(120,170,255,.12); border: 1px solid rgba(120,170,255,.35); border-radius: 12px; padding: 3px 10px; font-size: 12px; }
+.alias-chip em { font-style: normal; color: var(--muted, #9aa); font-size: 11px; }
+.alias-x { cursor: pointer; color: #e88; margin-left: 2px; }
+.person-habits { margin-top: 6px; }
+.kb-card { background: var(--panel2, rgba(255,255,255,.03)); border: 1px solid var(--line, rgba(255,255,255,.08)); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; }
+.kb-top { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.kb-top .kb-del { margin-left: auto; }
+.kb-text { font-size: 13px; color: var(--text, #ddd); margin-top: 6px; line-height: 1.6; }
+.tag.kind-subject { border-color: #4b8; }
+.tag.kind-person { border-color: #e8a33d; }
+.tag.kind-skill { border-color: #6aa8ff; }
+.tag.kind-common { border-color: #888; }

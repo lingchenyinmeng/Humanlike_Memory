@@ -22,13 +22,13 @@ PLUGIN_ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.dirname(PLUGIN_ROOT))
 sys.path.insert(0, PLUGIN_ROOT)
 
-from astrbot_plugin_human_like_memory.core.semantic import (  # noqa: E402
+from Humanlike_Memory.core.semantic import (  # noqa: E402
     DEFAULT_BASE,
     DEFAULT_MODEL,
     EmbeddingClient,
     VectorIndex,
 )
-from astrbot_plugin_human_like_memory.tools.migrate_from_livingmemory import (  # noqa: E402
+from Humanlike_Memory.tools.migrate_from_livingmemory import (  # noqa: E402
     find_data_dir,
 )
 
@@ -38,7 +38,7 @@ def default_db() -> str | None:
     if not data:
         return None
     return os.path.join(
-        data, "plugin_data", "astrbot_plugin_human_like_memory", "memory.db"
+        data, "plugin_data", "Humanlike_Memory", "memory.db"
     )
 
 

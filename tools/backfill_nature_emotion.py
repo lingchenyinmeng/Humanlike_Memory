@@ -20,8 +20,8 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.dirname(ROOT))
 sys.path.insert(0, ROOT)
 
-from astrbot_plugin_human_like_memory.core.emotion import classify_emotion  # noqa: E402
-from astrbot_plugin_human_like_memory.core.nature import resolve_full  # noqa: E402
+from Humanlike_Memory.core.emotion import classify_emotion  # noqa: E402
+from Humanlike_Memory.core.nature import resolve_full  # noqa: E402
 
 
 def find_db() -> str:
@@ -31,7 +31,7 @@ def find_db() -> str:
     base = os.path.join(
         os.path.dirname(os.path.dirname(ROOT)),
         "plugin_data",
-        "astrbot_plugin_human_like_memory",
+        "Humanlike_Memory",
         "memory.db",
     )
     return base

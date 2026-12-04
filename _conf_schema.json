@@ -476,5 +476,101 @@
     "hint": "短于这个字数的不入库，默认 4",
     "type": "int",
     "default": 4
+  },
+  "knowledge_enabled": {
+    "description": "知识库",
+    "hint": "除了「发生过什么」，还记「我知道什么」：学科知识、某个人的习惯性格、常识、技能。学习插件学到的东西会写进来",
+    "type": "bool",
+    "default": true
+  },
+  "knowledge_inject_count": {
+    "description": "每轮注入几条知识",
+    "hint": "默认 2，按关键词匹配",
+    "type": "int",
+    "default": 2
+  },
+  "knowledge_inject_chars": {
+    "description": "知识注入字数上限",
+    "hint": "默认 200",
+    "type": "int",
+    "default": 200
+  },
+  "person_cards_enabled": {
+    "description": "人物卡（称呼/身份/习惯）",
+    "hint": "记住每个人怎么称呼（外号、别称、爱称）、什么身份、有什么习惯（作息、饮食），聊天提到这个人时带上一句",
+    "type": "bool",
+    "default": true
+  },
+  "person_cards_inject_chars": {
+    "description": "人物卡注入字数上限",
+    "hint": "默认 120",
+    "type": "int",
+    "default": 120
+  },
+  "recall_pronoun_to_you": {
+    "description": "私聊回忆时把「他」换成「你」",
+    "hint": "开：主人相关的记忆里第三人称「他」会换成「你」，免得她对着主人说「他」；群聊不换",
+    "type": "bool",
+    "default": true
+  },
+  "monthly_date_hint": {
+    "description": "「每月一次」按周期推算",
+    "hint": "开：像「每月过一次生日」这种会算出下次具体日期；关：只按普通日期处理，不推算每月",
+    "type": "bool",
+    "default": true
+  },
+  "self_inject_enabled": {
+    "description": "统一「我」的开头",
+    "hint": "开：注入最前面加一行「【我】我是…」，跟人格/学习插件用同一份自我模型",
+    "type": "bool",
+    "default": true
+  },
+  "unknown_enabled": {
+    "description": "「我不知道」",
+    "hint": "开：查不到就记下「不知道」，被问多次的会进注入并催学习",
+    "type": "bool",
+    "default": true
+  },
+  "unknown_inject_count": {
+    "description": "每轮注入几条「我拿不准的」",
+    "hint": "默认 2，只挑被问过 2 次以上的",
+    "type": "int",
+    "default": 2
+  },
+  "judge_enabled": {
+    "description": "回答前自检把握度",
+    "hint": "开：问到知识型问题时，先把检索到的证据交给模型判一次「到底知不知道」，拿不准就提醒她别编（多一次小调用）",
+    "type": "bool",
+    "default": true
+  },
+  "judge_only_questions": {
+    "description": "只对问句自检",
+    "hint": "开：只有像问题的消息才自检；关：每句都判（更慢更贵）",
+    "type": "bool",
+    "default": true
+  },
+  "judge_timeout": {
+    "description": "自检超时（秒）",
+    "hint": "默认 30，超时就不判（不影响正常回复）",
+    "type": "int",
+    "default": 30
+  },
+  "judge_cache_sec": {
+    "description": "同一个问题多久内不重复判",
+    "hint": "默认 600 秒",
+    "type": "int",
+    "default": 600
+  },
+  "tools_inject_enabled": {
+    "description": "告诉她手上有哪些工具",
+    "hint": "开：注入里加一句「你手上的工具」名单，她知道能自己调",
+    "type": "bool",
+    "default": true
+  },
+  "learn_on_unknown": {
+    "description": "不知道就递给学习插件",
+    "hint": "开：自检判「不知道」时，写一条学习待办，让她尽快去学",
+    "type": "bool",
+    "default": true
   }
 }

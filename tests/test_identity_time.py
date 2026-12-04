@@ -12,10 +12,10 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.dirname(ROOT))
 sys.path.insert(0, ROOT)
 
-from astrbot_plugin_human_like_memory.core import names  # noqa: E402
-from astrbot_plugin_human_like_memory.core.activation import date_note, is_monthly, mentioned_date  # noqa: E402
-from astrbot_plugin_human_like_memory.core.injector import format_atom, normalize_text  # noqa: E402
-from astrbot_plugin_human_like_memory.core.models import Atom  # noqa: E402
+from Humanlike_Memory.core import names  # noqa: E402
+from Humanlike_Memory.core.activation import date_note, is_monthly, mentioned_date  # noqa: E402
+from Humanlike_Memory.core.injector import format_atom, normalize_text  # noqa: E402
+from Humanlike_Memory.core.models import Atom  # noqa: E402
 
 NOW = datetime(2026, 12, 3, 13, 0, 0).timestamp()
 
@@ -61,11 +61,11 @@ class TestDateNote(unittest.TestCase):
 
     def test_future(self):
         note = date_note("生日是12月20日", created_at=NOW, now=NOW)
-        self.assertEqual(note, "（还有 17 天）")
+        self.assertIn("还有 17 天", note)
 
     def test_today(self):
         note = date_note("生日是12月3日", created_at=NOW, now=NOW)
-        self.assertEqual(note, "（就是今天）")
+        self.assertIn("就是今天", note)
 
     def test_monthly(self):
         note = date_note("以后每个月给她过一次生日", created_at=NOW - 35 * 86400, now=NOW)

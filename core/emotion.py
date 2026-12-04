@@ -39,7 +39,7 @@ EMOTIONS: list[dict] = [
     {"code": "loneliness", "name": "孤独", "parent": "sadness", "valence": -0.6, "arousal": 0.3,
      "keywords": ["孤独", "一个人", "没人", "冷清", "空落落"]},
     {"code": "disappointment", "name": "失落", "parent": "sadness", "valence": -0.6, "arousal": 0.4,
-     "keywords": ["失望", "失落", "没劲", "算了", "白高兴", "没干成", "没做好", "白忙", "落空", "没成", "不够", "缺"]},
+     "keywords": ["失望", "失落", "没劲", "白高兴", "落空", "白忙", "没干成", "没做好", "算了"]},
     {"code": "hurt", "name": "委屈", "parent": "sadness", "valence": -0.7, "arousal": 0.5,
      "keywords": ["委屈", "冤枉", "凭什么", "我又没", "被误解"]},
     {"code": "guilt", "name": "愧疚", "parent": "sadness", "valence": -0.5, "arousal": 0.5,
@@ -54,7 +54,9 @@ EMOTIONS: list[dict] = [
     {"code": "anger", "name": "愤怒", "parent": "anger", "valence": -0.8, "arousal": 0.8,
      "keywords": ["生气", "愤怒", "火大", "混蛋", "气死", "过分"]},
     {"code": "annoyance", "name": "烦躁", "parent": "anger", "valence": -0.6, "arousal": 0.7,
-     "keywords": ["烦", "烦躁", "别烦", "吵", "烦死", "又来了", "闹", "受不了", "闹心"]},
+     # 单字「烦 / 吵 / 闹」命中率太差（"改掉毛病""凑热闹"都会被算成烦躁），必须带上下文
+     "keywords": ["烦躁", "烦死", "好烦", "很烦", "真烦", "烦人", "烦不烦", "别烦", "嫌烦",
+                  "闹心", "别闹", "吵死", "太吵", "吵得", "受不了", "又来了"]},
     {"code": "resentment", "name": "怨气", "parent": "anger", "valence": -0.6, "arousal": 0.5,
      "keywords": ["凭什么", "明明", "偏心", "不公平", "总是我"]},
     {"code": "jealousy", "name": "嫉妒", "parent": "anger", "valence": -0.5, "arousal": 0.6,
@@ -74,7 +76,7 @@ EMOTIONS: list[dict] = [
     {"code": "surprise", "name": "惊讶", "parent": "surprise", "valence": 0.0, "arousal": 0.8,
      "keywords": ["惊讶", "没想到", "居然", "竟然", "真的假的", "天啊"]},
     {"code": "confusion", "name": "困惑", "parent": "surprise", "valence": 0.0, "arousal": 0.5,
-     "keywords": ["困惑", "不懂", "啥意思", "没听懂", "为什么", "奇怪"]},
+     "keywords": ["困惑", "不懂", "啥意思", "没听懂", "想不通", "搞不明白", "奇怪"]},
     # 厌恶
     {"code": "disgust", "name": "厌恶", "parent": "disgust", "valence": -0.8, "arousal": 0.6,
      "keywords": ["恶心", "讨厌", "厌恶", "受不了", "反胃"]},
@@ -92,7 +94,7 @@ EMOTIONS: list[dict] = [
     {"code": "tenderness", "name": "心疼", "parent": "other", "valence": -0.2, "arousal": 0.5,
      "keywords": ["心疼", "不舍得", "别太累", "委屈你", "心疼你"]},
     {"code": "curiosity", "name": "好奇", "parent": "other", "valence": 0.3, "arousal": 0.6,
-     "keywords": ["好奇", "想看看", "是什么", "为啥", "有意思", "啥"]},
+     "keywords": ["好奇", "想看看", "为什么", "为啥", "什么意思", "有意思", "想知道"]},
     {"code": "nostalgia", "name": "怀念", "parent": "other", "valence": 0.0, "arousal": 0.4,
      "keywords": ["怀念", "以前", "那时候", "还记得", "从前"]},
     {"code": "admiration", "name": "钦佩", "parent": "other", "valence": 0.6, "arousal": 0.4,
@@ -233,7 +235,33 @@ def emotion_cn(code: str) -> str:
     return str(EMOTION_BY_CODE.get(str(code or ""), {}).get("name") or code or "")
 
 
+# 强情绪痕迹：感叹、省略、拟声、脏话、撒娇、吐槽腔。
+# 用于「这条记忆到底表没表现出情绪」的守卫——只是陈述事情的不算。
+# 注意别被假朋友骗：「工服了」不是「服了」，「拒绝了」不是「绝了」。
+_EMO_MARK = re.compile(
+    r"[！!…～~]|哈哈|嘿嘿|呜呜|啊啊|唉|哎|啧|无语|(?<![工衣西校制旗])服了|"
+    r"(?<![拒])绝了|救命|麻了|裂开|"
+    r"烦死|好烦|气死|气人|难过|伤心|开心|高兴|害怕|担心|委屈|失望|孤独|"
+    r"谢谢|对不起|心疼|想你|讨厌|恶心|紧张|慌|兴奋|激动|无聊|尴尬|害羞|好奇"
+)
+
+
+def has_emotion_evidence(text: str, code: str = "") -> bool:
+    """这段文字里有没有情绪痕迹（该情绪的触发词，或明显的情绪标记）。
+
+    只是记录「谁说了什么事实」的，不算有情绪。
+    """
+    t = str(text or "").strip()
+    if not t:
+        return False
+    kws = (EMOTION_BY_CODE.get(str(code or ""), {}) or {}).get("keywords") or []
+    if any(k and k in t for k in kws):
+        return True
+    return bool(_EMO_MARK.search(t))
+
+
 __all__ = [
+    "has_emotion_evidence",
     "EMOTIONS",
     "EMOTION_BY_CODE",
     "NATURE_EMOTION_HINT",

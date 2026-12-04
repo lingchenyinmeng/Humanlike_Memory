@@ -22,8 +22,8 @@ sys.path.insert(0, PLUGIN_ROOT)
 
 import aiosqlite
 
-from astrbot_plugin_human_like_memory.core.nature import resolve_nature  # noqa: E402
-from astrbot_plugin_human_like_memory.tools.migrate_from_livingmemory import (  # noqa: E402
+from Humanlike_Memory.core.nature import resolve_nature  # noqa: E402
+from Humanlike_Memory.tools.migrate_from_livingmemory import (  # noqa: E402
     find_data_dir,
 )
 
@@ -33,7 +33,7 @@ def default_db() -> str | None:
     if not data:
         return None
     return os.path.join(
-        data, "plugin_data", "astrbot_plugin_human_like_memory", "memory.db"
+        data, "plugin_data", "Humanlike_Memory", "memory.db"
     )
 
 

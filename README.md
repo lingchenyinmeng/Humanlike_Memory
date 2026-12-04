@@ -1,4 +1,4 @@
-# Human-like Memory
+# Humanlike_Memory
 
 一套给 AstrBot 用的**独立长期记忆插件**。零依赖（只要 SQLite），可选接本机 Ollama 做语义检索。
 
@@ -192,14 +192,14 @@ git clone https://github.com/lingchenyinmeng/astrbot_plugin_human_like_memory.gi
 
 ### 方式三：zip 包
 
-解压得到 `astrbot_plugin_human_like_memory/` 整个目录，放进 `data/plugins/`，重启。
+解压得到 `Humanlike_Memory/` 整个目录，放进 `data/plugins/`，重启。
 
 ### 装完检查
 
 1. 日志里出现这一行：
 
    ```
-   [human_like_mem] 已启动 | 库: .../plugin_data/astrbot_plugin_human_like_memory/memory.db
+   [human_like_mem] 已启动 | 库: .../plugin_data/Humanlike_Memory/memory.db
    ```
 
 2. AstrBot 插件列表里能看到 **Human-like Memory**
@@ -208,7 +208,7 @@ git clone https://github.com/lingchenyinmeng/astrbot_plugin_human_like_memory.gi
 ### 数据目录
 
 ```
-data/plugin_data/astrbot_plugin_human_like_memory/
+data/plugin_data/Humanlike_Memory/
 ├── memory.db          记忆库（原子 + 对话）
 ├── people.db          人库（人物 + 关系 + 底色）
 ├── conversations.db   会话映射
@@ -241,7 +241,7 @@ python tools/build_embeddings.py
 ### 跑测试
 
 ```bash
-cd data/plugins/astrbot_plugin_human_like_memory
+cd data/plugins/Humanlike_Memory
 python -m unittest discover -s tests -v
 ```
 
@@ -271,7 +271,7 @@ python tools/build_embeddings.py
 
 **Q：和 LivingMemory 能一起装吗？** 不建议。两个都往上下文注入记忆，会各记一份互相干扰。
 
-**Q：记忆存哪？** `data/plugin_data/astrbot_plugin_human_like_memory/` 下的 `memory.db`、`conversations.db`、`people.db`，纯 SQLite，可直接备份或查看。
+**Q：记忆存哪？** `data/plugin_data/Humanlike_Memory/` 下的 `memory.db`、`conversations.db`、`people.db`，纯 SQLite，可直接备份或查看。
 
 **Q：她判断错了怎么办？** 直接说「这条不是玩笑」，她会用 `correct_memory` 改，并写进改判历史。
 

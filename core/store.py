@@ -373,6 +373,96 @@ class MemoryStore:
                 )
                 """
             )
+            # 知识库：学科知识 / 某人的习惯性格 / 常识 / 技能
+            # 跟事件记忆分开：事件是「发生过什么」，知识是「我知道什么」
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS knowledge (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category     TEXT DEFAULT 'common',
+                    subject      TEXT DEFAULT '',
+                    content      TEXT NOT NULL,
+                    source       TEXT DEFAULT '',
+                    confidence   REAL DEFAULT 0.7,
+                    created_at   REAL NOT NULL,
+                    last_used_at REAL DEFAULT 0,
+                    use_count    INTEGER DEFAULT 0,
+                    mention_count INTEGER DEFAULT 0,
+                    last_mention_at REAL DEFAULT 0,
+                    depth        INTEGER DEFAULT 0
+                )
+                """
+            )
+            # 老库补列（知识库频率 / 学习深度）
+            _kcols = {
+                row[1]
+                for row in await (
+                    await db.execute("PRAGMA table_info(knowledge)")
+                ).fetchall()
+            }
+            for _col, _decl in {
+                "mention_count": "INTEGER DEFAULT 0",
+                "last_mention_at": "REAL DEFAULT 0",
+                "depth": "INTEGER DEFAULT 0",
+            }.items():
+                if _col not in _kcols:
+                    await db.execute(f"ALTER TABLE knowledge ADD COLUMN {_col} {_decl}")
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_knowledge_cat ON knowledge(category)"
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_knowledge_subject ON knowledge(subject)"
+            )
+            # 人物卡：某人怎么称呼（外号/爱称）、什么身份、有什么习惯
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS person_cards (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_key TEXT NOT NULL UNIQUE,
+                    name       TEXT DEFAULT '',
+                    aliases    TEXT DEFAULT '[]',
+                    relation   TEXT DEFAULT '',
+                    habits     TEXT DEFAULT '{}',
+                    notes      TEXT DEFAULT '',
+                    source     TEXT DEFAULT '',
+                    updated_at REAL DEFAULT 0
+                )
+                """
+            )
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_person_cards_key ON person_cards(person_key)"
+            )
+            # 我不知道的事：被问过但答不上来的，攒着催学习
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS unknowns (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    topic         TEXT NOT NULL UNIQUE,
+                    asked_count   INTEGER DEFAULT 1,
+                    source        TEXT DEFAULT 'asked',
+                    status        TEXT DEFAULT 'open',
+                    note          TEXT DEFAULT '',
+                    confidence    REAL DEFAULT 0,
+                    missing       TEXT DEFAULT '',
+                    judge         TEXT DEFAULT '',
+                    created_at    REAL NOT NULL,
+                    last_asked_at REAL DEFAULT 0,
+                    resolved_at   REAL DEFAULT 0
+                )
+                """
+            )
+            # 老库补列：自检出来的把握度 / 缺什么
+            _ucols = {
+                row[1]
+                for row in await (await db.execute("PRAGMA table_info(unknowns)")).fetchall()
+            }
+            for _col, _decl in {
+                "confidence": "REAL DEFAULT 0",
+                "missing": "TEXT DEFAULT ''",
+                "judge": "TEXT DEFAULT ''",
+            }.items():
+                if _col not in _ucols:
+                    await db.execute(f"ALTER TABLE unknowns ADD COLUMN {_col} {_decl}")
             # 情绪库：可扩展（内置 40 条，主人也能加）
             await db.execute(
                 """
@@ -694,6 +784,13 @@ class MemoryStore:
                         atom.ttl_days = self.staging_ttl_days
                 else:
                     atom.ttl_days = atom.compute_ttl()
+                # 寿命倍率：人格插件觉得「怕被忘」时可以调大，忘得就慢
+                try:
+                    scale = float(self.config.get("ttl_scale", 1.0) or 1.0)
+                except (TypeError, ValueError):
+                    scale = 1.0
+                if scale != 1.0 and atom.ttl_days:
+                    atom.ttl_days = atom.ttl_days * max(0.2, min(5.0, scale))
                 atom.expires_at = now + atom.ttl_days * 86400.0
                 atom.create_time = atom.create_time or now
                 atom.last_access = now
@@ -1468,6 +1565,15 @@ class MemoryStore:
             row = await cursor.fetchone()
         return self._row_to_atom(row) if row else None
 
+    async def all_atoms(self, limit: int = 5000) -> list[Atom]:
+        """按 id 倒序取一批（维护工具用，比如重判情绪）。"""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT * FROM atoms ORDER BY id DESC LIMIT ?", (max(1, int(limit)),)
+            )
+            rows = await cursor.fetchall()
+        return [self._row_to_atom(r) for r in rows]
+
     async def load_inject_cursor(self, session_id: str) -> list[int]:
         """上次贴过的原子 id 列表（跨轮去重用）。"""
         async with self._connect() as db:
@@ -1542,6 +1648,427 @@ class MemoryStore:
             cur = await db.execute(
                 "UPDATE atoms SET level = ?, level_by = ?, level_reason = ? WHERE id = ?",
                 (lv, str(by or "owner"), str(reason or ""), int(atom_id)),
+            )
+            await db.commit()
+            return bool(cur.rowcount)
+
+    # ---------- 知识库 ----------
+
+    async def add_knowledge(
+        self,
+        content: str,
+        *,
+        category: str = "common",
+        subject: str = "",
+        source: str = "",
+        confidence: float = 0.7,
+    ) -> int:
+        """记一条知识（学科 / 某人的习惯性格 / 常识 / 技能）。"""
+        text = str(content or "").strip()
+        if not text:
+            return 0
+        try:
+            conf = max(0.0, min(1.0, float(confidence or 0.7)))
+        except (TypeError, ValueError):
+            conf = 0.7
+        async with self._connect() as db:
+            cur = await db.execute(
+                "INSERT INTO knowledge(category, subject, content, source, confidence, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    str(category or "common")[:20],
+                    str(subject or "")[:40],
+                    text[:500],
+                    str(source or "")[:40],
+                    conf,
+                    time.time(),
+                ),
+            )
+            await db.commit()
+            return int(cur.lastrowid or 0)
+
+    async def search_knowledge(self, query: str, limit: int = 2) -> list[dict]:
+        """按关键词找知识；找不到就退最近用过的。"""
+        q = str(query or "").strip()
+        words = [w for w in re.split(r"[\s，,。.；;！!？?、]+", q) if len(w) >= 2][:6]
+        rows: list[dict] = []
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            if words:
+                conds = " OR ".join(
+                    "(content LIKE ? OR subject LIKE ?)" for _ in words
+                )
+                params: list[Any] = []
+                for w in words:
+                    params.extend([f"%{w}%", f"%{w}%"])
+                cur = await db.execute(
+                    f"SELECT * FROM knowledge WHERE {conds} "
+                    "ORDER BY use_count DESC, created_at DESC LIMIT ?",
+                    (*params, max(1, int(limit))),
+                )
+                rows = [dict(r) for r in await cur.fetchall()]
+            if not words:
+                cur = await db.execute(
+                    "SELECT * FROM knowledge ORDER BY use_count DESC, created_at DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                )
+                rows = [dict(r) for r in await cur.fetchall()]
+        return rows
+
+    async def touch_knowledge(self, ids: list[int]) -> None:
+        ids = [int(x) for x in (ids or []) if x]
+        if not ids:
+            return
+        async with self._connect() as db:
+            await db.executemany(
+                "UPDATE knowledge SET use_count = use_count + 1, last_used_at = ? WHERE id = ?",
+                [(time.time(), i) for i in ids],
+            )
+            await db.commit()
+
+    async def bump_knowledge_mention(self, ids: list[int]) -> None:
+        """这东西又在聊天里出现了：频率 +1（跟「注入过」分开记）。"""
+        ids = [int(x) for x in (ids or []) if x]
+        if not ids:
+            return
+        async with self._connect() as db:
+            await db.executemany(
+                "UPDATE knowledge SET mention_count = mention_count + 1, "
+                "last_mention_at = ? WHERE id = ?",
+                [(time.time(), i) for i in ids],
+            )
+            await db.commit()
+
+    async def knowledge_needing_study(
+        self, *, min_mention: int = 3, max_conf: float = 0.65, limit: int = 5
+    ) -> list[dict]:
+        """反复出现、但还没弄明白的概念（频率够高 + 把握不够）。"""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM knowledge WHERE mention_count >= ? AND confidence <= ? "
+                "ORDER BY mention_count DESC, last_mention_at DESC LIMIT ?",
+                (max(1, int(min_mention)), float(max_conf), max(1, int(limit))),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def set_knowledge_confidence(
+        self, knowledge_id: int, confidence: float, *, depth: int | None = None
+    ) -> None:
+        """学完/学深了：把握提高，深度 +1。"""
+        try:
+            conf = max(0.0, min(1.0, float(confidence)))
+        except (TypeError, ValueError):
+            conf = 0.7
+        async with self._connect() as db:
+            if depth is None:
+                await db.execute(
+                    "UPDATE knowledge SET confidence = ? WHERE id = ?",
+                    (conf, int(knowledge_id)),
+                )
+            else:
+                await db.execute(
+                    "UPDATE knowledge SET confidence = ?, depth = ? WHERE id = ?",
+                    (conf, int(depth), int(knowledge_id)),
+                )
+            await db.commit()
+
+    async def recent_knowledge(self, limit: int = 5) -> list[dict]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM knowledge ORDER BY id DESC LIMIT ?", (max(1, int(limit)),)
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def knowledge_count(self) -> int:
+        async with self._connect() as db:
+            cur = await db.execute("SELECT COUNT(*) FROM knowledge")
+            row = await cur.fetchone()
+        try:
+            return int((row or [0])[0] or 0)
+        except (TypeError, IndexError, ValueError):
+            return 0
+
+    async def delete_knowledge(self, knowledge_id: int) -> bool:
+        async with self._connect() as db:
+            cur = await db.execute(
+                "DELETE FROM knowledge WHERE id = ?", (int(knowledge_id),)
+            )
+            await db.commit()
+            return bool(cur.rowcount)
+
+    # ---------- 我不知道 ----------
+
+    async def record_unknown(
+        self,
+        topic: str,
+        *,
+        source: str = "asked",
+        note: str = "",
+        confidence: float = 0.0,
+        missing: str = "",
+        judge: str = "",
+    ) -> int:
+        """记一笔「这个我不知道」；同一个话题再问就累加次数，并更新最新判定。"""
+        t = str(topic or "").strip()[:80]
+        if not t:
+            return 0
+        now = time.time()
+        try:
+            conf = max(0.0, min(1.0, float(confidence or 0)))
+        except (TypeError, ValueError):
+            conf = 0.0
+        async with self._connect() as db:
+            await db.execute(
+                "INSERT INTO unknowns(topic, asked_count, source, status, note, "
+                "confidence, missing, judge, created_at, last_asked_at) "
+                "VALUES (?, 1, ?, 'open', ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(topic) DO UPDATE SET asked_count = asked_count + 1, "
+                "last_asked_at = excluded.last_asked_at, source = excluded.source, "
+                "status = 'open', resolved_at = 0, note = excluded.note, "
+                "confidence = excluded.confidence, missing = excluded.missing, "
+                "judge = excluded.judge",
+                (
+                    t,
+                    str(source or "")[:20],
+                    str(note or "")[:200],
+                    conf,
+                    str(missing or "")[:200],
+                    str(judge or "")[:20],
+                    now,
+                    now,
+                ),
+            )
+            await db.commit()
+            cur = await db.execute("SELECT id FROM unknowns WHERE topic = ?", (t,))
+            row = await cur.fetchone()
+        return int((row or [0])[0] or 0)
+
+    async def list_unknowns(self, *, status: str = "open", limit: int = 20) -> list[dict]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            if status:
+                cur = await db.execute(
+                    "SELECT * FROM unknowns WHERE status = ? "
+                    "ORDER BY asked_count DESC, last_asked_at DESC LIMIT ?",
+                    (str(status), max(1, int(limit))),
+                )
+            else:
+                cur = await db.execute(
+                    "SELECT * FROM unknowns ORDER BY asked_count DESC, "
+                    "last_asked_at DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def resolve_unknown(self, topic: str) -> bool:
+        t = str(topic or "").strip()[:80]
+        if not t:
+            return False
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE unknowns SET status = 'resolved', resolved_at = ? "
+                "WHERE topic = ? AND status = 'open'",
+                (time.time(), t),
+            )
+            await db.commit()
+            return bool(cur.rowcount)
+
+    async def unknown_count(self, status: str = "open") -> int:
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT COUNT(*) FROM unknowns WHERE status = ?", (str(status),)
+            )
+            row = await cur.fetchone()
+        return int((row or [0])[0] or 0)
+
+    async def delete_unknown(self, topic: str) -> bool:
+        async with self._connect() as db:
+            cur = await db.execute(
+                "DELETE FROM unknowns WHERE topic = ?", (str(topic or "").strip()[:80],)
+            )
+            await db.commit()
+            return bool(cur.rowcount)
+
+    # ---------- 人物卡（称呼 / 身份 / 习惯） ----------
+
+    @staticmethod
+    def _aliases_of(raw: Any) -> list[dict]:
+        try:
+            data = json.loads(raw or "[]")
+        except Exception:
+            return []
+        out: list[dict] = []
+        if isinstance(data, list):
+            for it in data:
+                if isinstance(it, str) and it.strip():
+                    out.append({"text": it.strip(), "kind": "外号"})
+                elif isinstance(it, dict) and str(it.get("text") or "").strip():
+                    out.append(
+                        {
+                            "text": str(it["text"]).strip()[:20],
+                            "kind": str(it.get("kind") or "外号")[:10],
+                        }
+                    )
+        return out
+
+    async def upsert_person_card(
+        self,
+        person_key: str,
+        *,
+        name: str = "",
+        aliases: list | None = None,
+        relation: str | None = None,
+        habits: dict | None = None,
+        notes: str | None = None,
+        source: str = "",
+    ) -> str:
+        """建/更新一张人物卡。aliases 和 habits 是合并，不是覆盖。"""
+        key = str(person_key or "").strip()
+        if not key:
+            return ""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM person_cards WHERE person_key = ?", (key,)
+            )
+            row = await cur.fetchone()
+            if row:
+                old_aliases = self._aliases_of(row["aliases"])
+                try:
+                    old_habits = json.loads(row["habits"] or "{}")
+                except Exception:
+                    old_habits = {}
+                if not isinstance(old_habits, dict):
+                    old_habits = {}
+            else:
+                old_aliases = []
+                old_habits = {}
+
+            merged_aliases = {a["text"]: a for a in old_aliases}
+            for it in aliases or []:
+                if isinstance(it, str) and it.strip():
+                    merged_aliases[it.strip()] = {"text": it.strip()[:20], "kind": "外号"}
+                elif isinstance(it, dict) and str(it.get("text") or "").strip():
+                    t = str(it["text"]).strip()[:20]
+                    merged_aliases[t] = {"text": t, "kind": str(it.get("kind") or "外号")[:10]}
+            merged_habits = dict(old_habits)
+            for k, v in (habits or {}).items():
+                if str(v or "").strip():
+                    merged_habits[str(k)[:16]] = str(v).strip()[:200]
+
+            new_name = str(name or key).strip()[:40]
+            new_relation = (
+                str(relation).strip()[:40]
+                if relation is not None
+                else (str(row["relation"] or "") if row else "")
+            )
+            new_notes = (
+                str(notes).strip()[:500]
+                if notes is not None
+                else (str(row["notes"] or "") if row else "")
+            )
+            await db.execute(
+                "INSERT INTO person_cards(person_key, name, aliases, relation, habits, "
+                "notes, source, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(person_key) DO UPDATE SET name=excluded.name, "
+                "aliases=excluded.aliases, relation=excluded.relation, "
+                "habits=excluded.habits, notes=excluded.notes, "
+                "updated_at=excluded.updated_at",
+                (
+                    key,
+                    new_name,
+                    json.dumps(list(merged_aliases.values()), ensure_ascii=False),
+                    new_relation,
+                    json.dumps(merged_habits, ensure_ascii=False),
+                    new_notes,
+                    str(source or "")[:40],
+                    time.time(),
+                ),
+            )
+            await db.commit()
+        return key
+
+    async def get_person_card(self, person_key: str) -> dict | None:
+        key = str(person_key or "").strip()
+        if not key:
+            return None
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM person_cards WHERE person_key = ?", (key,)
+            )
+            row = await cur.fetchone()
+        return self._card_row(row) if row else None
+
+    @staticmethod
+    def _card_row(row) -> dict:
+        return {
+            "id": row["id"],
+            "person_key": row["person_key"],
+            "name": row["name"] or row["person_key"],
+            "aliases": MemoryStore._aliases_of(row["aliases"]),
+            "relation": row["relation"] or "",
+            "habits": json.loads(row["habits"] or "{}")
+            if str(row["habits"] or "").strip().startswith("{")
+            else {},
+            "notes": row["notes"] or "",
+            "source": row["source"] or "",
+            "updated_at": float(row["updated_at"] or 0),
+        }
+
+    async def list_person_cards(self, limit: int = 50) -> list[dict]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM person_cards ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            )
+            rows = await cur.fetchall()
+        return [self._card_row(r) for r in rows]
+
+    async def match_person_cards(self, text: str, limit: int = 3) -> list[dict]:
+        """按「名字或别名出现在这段话里」找人。"""
+        t = str(text or "")
+        if not t:
+            return []
+        hits: list[tuple[int, dict]] = []
+        for card in await self.list_person_cards(200):
+            names = [card["name"], card["person_key"]]
+            names += [a["text"] for a in card["aliases"]]
+            score = sum(1 for n in names if n and n in t)
+            if score:
+                hits.append((score, card))
+        hits.sort(key=lambda x: -x[0])
+        return [c for _, c in hits[: max(1, int(limit))]]
+
+    async def remove_alias(self, person_key: str, alias: str) -> bool:
+        key = str(person_key or "").strip()
+        target = str(alias or "").strip()
+        if not key or not target:
+            return False
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM person_cards WHERE person_key = ?", (key,)
+            )
+            row = await cur.fetchone()
+            if not row:
+                return False
+            kept = [a for a in self._aliases_of(row["aliases"]) if a["text"] != target]
+            await db.execute(
+                "UPDATE person_cards SET aliases = ?, updated_at = ? WHERE person_key = ?",
+                (json.dumps(kept, ensure_ascii=False), time.time(), key),
+            )
+            await db.commit()
+        return True
+
+    async def delete_person_card(self, person_key: str) -> bool:
+        async with self._connect() as db:
+            cur = await db.execute(
+                "DELETE FROM person_cards WHERE person_key = ?",
+                (str(person_key or "").strip(),),
             )
             await db.commit()
             return bool(cur.rowcount)

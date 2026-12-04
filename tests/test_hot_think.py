@@ -12,7 +12,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.dirname(ROOT))
 sys.path.insert(0, ROOT)
 
-from astrbot_plugin_human_like_memory.core import names  # noqa: E402
+from Humanlike_Memory.core import names  # noqa: E402
 
 
 class _Resp:
@@ -77,7 +77,7 @@ ROW = {
 
 
 def _make(provider):
-    from astrbot_plugin_human_like_memory.main import LingguangMemory
+    from Humanlike_Memory.main import LingguangMemory
 
     plugin = LingguangMemory.__new__(LingguangMemory)
     plugin.conf = {

@@ -47,7 +47,7 @@ def _find_data_dir() -> str:
 _DATA = _find_data_dir()
 HIST_DB = os.path.join(_DATA, "data_v4.db")
 OUT_DEFAULT = os.path.join(
-    _DATA, "plugin_data", "astrbot_plugin_human_like_memory", "slang.json"
+    _DATA, "plugin_data", "Humanlike_Memory", "slang.json"
 )
 
 # 明显不是黑话的词

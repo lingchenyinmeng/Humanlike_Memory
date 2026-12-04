@@ -15,7 +15,7 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="repla
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_ROOT = os.path.dirname(HERE)
-SIBLING = os.path.join(os.path.dirname(PLUGIN_ROOT), "astrbot_plugin_human_like_personality")
+SIBLING = os.path.join(os.path.dirname(PLUGIN_ROOT), "Humanlike_Personality")
 ROOTS = [PLUGIN_ROOT] + ([SIBLING] if os.path.isdir(SIBLING) else [])
 
 # 这些不是"字段"，是嵌套 dict 里的 key，允许出现

@@ -16,7 +16,7 @@ sys.path.insert(0, ROOT)
 
 
 def _fresh_store(name: str, config: dict | None = None):
-    from astrbot_plugin_human_like_memory.core.store import MemoryStore
+    from Humanlike_Memory.core.store import MemoryStore
 
     tmp = os.path.join(tempfile.gettempdir(), f"hlm_{name}.db")
     if os.path.exists(tmp):
@@ -27,20 +27,20 @@ def _fresh_store(name: str, config: dict | None = None):
 
 class TestNegationGuard(unittest.TestCase):
     def test_opposite_meaning_not_similar(self):
-        from astrbot_plugin_human_like_memory.core.store import _similar
+        from Humanlike_Memory.core.store import _similar
 
         self.assertGreaterEqual(_similar("我喜欢猫", "我喜欢猫"), 0.99)
         self.assertEqual(_similar("我喜欢猫", "我不喜欢猫"), 0.0)
         self.assertEqual(_similar("我喜欢猫", "我没喜欢过猫"), 0.0)
 
     def test_raw_similarity_still_available(self):
-        from astrbot_plugin_human_like_memory.core.store import _similar
+        from Humanlike_Memory.core.store import _similar
 
         raw = _similar("我喜欢猫", "我不喜欢猫", guard=False)
         self.assertGreater(raw, 0.8, "原始相似度应该还是高的")
 
     def test_false_friends(self):
-        from astrbot_plugin_human_like_memory.core.store import negation_signature
+        from Humanlike_Memory.core.store import negation_signature
 
         # 这些词里的「不/别」不是否定
         self.assertEqual(negation_signature("别人都说不错"), frozenset())
@@ -50,7 +50,7 @@ class TestNegationGuard(unittest.TestCase):
 
 class TestLevels(unittest.TestCase):
     def test_derive_floor_and_cap(self):
-        from astrbot_plugin_human_like_memory.core.levels import derive
+        from Humanlike_Memory.core.levels import derive
 
         lv, _ = derive(importance=0.4, mtype="command", subtype="rule")
         self.assertGreaterEqual(lv, 4, "规矩类最低 4")
@@ -62,14 +62,14 @@ class TestLevels(unittest.TestCase):
         self.assertEqual(lv, 5, "里程碑直接 5")
 
     def test_boost_stacks(self):
-        from astrbot_plugin_human_like_memory.core.levels import derive
+        from Humanlike_Memory.core.levels import derive
 
         base, _ = derive(importance=0.5)
         boosted, _ = derive(importance=0.5, nature="promise", emotion="anxiety", emotion_intensity=0.9)
         self.assertGreater(boosted, base)
 
     def test_ties_to_review_days(self):
-        from astrbot_plugin_human_like_memory.core.levels import review_interval_days
+        from Humanlike_Memory.core.levels import review_interval_days
 
         self.assertEqual(review_interval_days(1), 1)
         self.assertEqual(review_interval_days(3), 7)
@@ -78,7 +78,7 @@ class TestLevels(unittest.TestCase):
 
 class TestStoreLevelsAndReview(unittest.TestCase):
     def test_level_written_and_model_override(self):
-        from astrbot_plugin_human_like_memory.core.models import Atom
+        from Humanlike_Memory.core.models import Atom
 
         async def run():
             store, tmp = _fresh_store("level_a")
@@ -101,7 +101,7 @@ class TestStoreLevelsAndReview(unittest.TestCase):
         asyncio.run(run())
 
     def test_review_activation_seeded(self):
-        from astrbot_plugin_human_like_memory.core.models import Atom
+        from Humanlike_Memory.core.models import Atom
 
         async def run():
             store, tmp = _fresh_store("level_b")
@@ -121,7 +121,7 @@ class TestStoreLevelsAndReview(unittest.TestCase):
 
 class TestInjectCursor(unittest.TestCase):
     def test_cursor_and_cooldown(self):
-        from astrbot_plugin_human_like_memory.core.models import Atom
+        from Humanlike_Memory.core.models import Atom
 
         async def run():
             store, tmp = _fresh_store("cursor")
@@ -147,7 +147,7 @@ class TestInjectCursor(unittest.TestCase):
 
 class TestSupersede(unittest.TestCase):
     def test_conflict_keeps_old_and_marks(self):
-        from astrbot_plugin_human_like_memory.core.models import Atom
+        from Humanlike_Memory.core.models import Atom
 
         async def run():
             store, tmp = _fresh_store(
@@ -173,7 +173,7 @@ class TestSupersede(unittest.TestCase):
         asyncio.run(run())
 
     def test_same_meaning_still_reinforced(self):
-        from astrbot_plugin_human_like_memory.core.models import Atom
+        from Humanlike_Memory.core.models import Atom
 
         async def run():
             store, tmp = _fresh_store("reinforce")
@@ -194,7 +194,7 @@ class TestSupersede(unittest.TestCase):
 
 class TestExtractionFilter(unittest.TestCase):
     def test_filter(self):
-        from astrbot_plugin_human_like_memory.core.summarizer import Summarizer
+        from Humanlike_Memory.core.summarizer import Summarizer
 
         class _Ctx:
             pass

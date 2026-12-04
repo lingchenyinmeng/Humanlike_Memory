@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Human-like Memory</title>
+  <title>Humanlike_Memory</title>
   <link rel="stylesheet" href="./style.css" />
   <script>
     /* AstrBot 的页面桥接 SDK 需要自己引：从 URL 的 /_t/<token> 取 asset_token */
@@ -36,13 +36,52 @@
       <button data-tab="people">人物 <em id="cntPpl">0</em></button>
       <button data-tab="relations">关系 <em id="cntRel">0</em></button>
       <button data-tab="activations">火花 <em id="cntAct">0</em></button>
+      <button data-tab="personcards">人物卡 <em id="cntPC">0</em></button>
+      <button data-tab="knowledge">知识库 <em id="cntKB">0</em></button>
+      <button data-tab="unknowns">不知道 <em id="cntUnk">0</em></button>
       <button data-tab="quality">质量</button>
       <button data-tab="settings">设置</button>
     </nav>
 
-    <!-- 记忆 -->
-    <section class="view" id="view-memories">
+    <!-- 人物卡：称呼 / 身份 / 习惯 -->
+    <section class="view" id="view-personcards" hidden>
       <div class="filters">
+        <input id="pcName" type="text" placeholder="名字，比如 他" />
+        <input id="pcAlias" type="text" placeholder="外号/爱称，逗号隔开，比如 小明,阿明" />
+        <input id="pcRelation" type="text" placeholder="身份，比如 主人" />
+        <input id="pcHabits" type="text" placeholder="习惯：作息=七点上班；饮食=爱吃辣" />
+        <button class="primary" id="pcSave">保存</button>
+      </div>
+      <div class="person-cards" id="personCards"></div>
+    </section>
+
+    <!-- 知识库 -->
+    <section class="view" id="view-knowledge" hidden>
+      <div class="filters">
+        <select id="kbKind">
+          <option value="">全部</option>
+          <option value="subject">学科</option>
+          <option value="person">某人</option>
+          <option value="skill">技能</option>
+          <option value="common">常识</option>
+        </select>
+        <button class="ghost" id="kbRefresh">刷新</button>
+      </div>
+      <div class="list" id="kbList"></div>
+      <nav class="pager" id="kbPager"></nav>
+    </section>
+
+    <!-- 我不知道 -->
+    <section class="view" id="view-unknowns" hidden>
+      <div class="filters">
+        <button class="ghost" id="unkRefresh">刷新</button>
+        <span class="muted">被问过但还没学会的；点「已学会」标记解决，就催学习去补</span>
+      </div>
+      <div class="list" id="unknownList"></div>
+    </section>
+
+    <!-- 记忆 -->
+    <section class="view" id="view-memories">      <div class="filters">
         <select id="fStatus">
           <option value="">全部状态</option>
           <option value="candidate">暂存</option>

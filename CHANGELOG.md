@@ -1008,9 +1008,9 @@ await people.lonely_people()
 ### 三个接口
 
 ```
-GET /api/plug/astrbot_plugin_human_like_memory/page/stats
-GET /api/plug/astrbot_plugin_human_like_memory/page/atoms
-GET /api/plug/astrbot_plugin_human_like_memory/page/atom?id=
+GET /api/plug/Humanlike_Memory/page/stats
+GET /api/plug/Humanlike_Memory/page/atoms
+GET /api/plug/Humanlike_Memory/page/atom?id=
 ```
 
 ### 实现

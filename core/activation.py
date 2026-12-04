@@ -181,6 +181,26 @@ def mentioned_date(text: str, created_at: float = 0.0) -> date | None:
 _FUTURE_WORDS = ("快到了", "还有", "就要", "马上", "期待", "下次", "准备过")
 
 
+# 谈「插件怎么算日期」这种元话题，别再去推算日期：否则会把结论当成新事实，越滚越歪
+_META_HINTS = (
+    "记忆插件",
+    "按周期",
+    "下次是",
+    "已过",
+    "插件算",
+    "算成",
+    "判成",
+)
+
+# 「每月一次」要不要按周期推算（有些「每月过一次」其实是玩笑/口误）
+_MONTHLY_HINT_ENABLED = True
+
+
+def set_monthly_hint(enabled: bool) -> None:
+    global _MONTHLY_HINT_ENABLED
+    _MONTHLY_HINT_ENABLED = bool(enabled)
+
+
 def date_note(text: str, created_at: float = 0.0, now: float | None = None) -> str:
     """给记忆里的日期补一句「还有几天 / 已经过去几天」，防止把旧事当成还没发生。"""
     now_ts = time.time() if now is None else float(now)
@@ -188,9 +208,12 @@ def date_note(text: str, created_at: float = 0.0, now: float | None = None) -> s
     t = str(text or "")
     if not t:
         return ""
+    # 这条记忆本身在讨论「日期是怎么算的」——不是事件，不标
+    if any(w in t for w in _META_HINTS):
+        return ""
 
     # 每月一次的（比如她每月过一次生日）
-    if is_monthly(t):
+    if _MONTHLY_HINT_ENABLED and is_monthly(t):
         m = _DAY_OF_MONTH.search(t)
         if m:
             day = int(m.group(1))
@@ -205,9 +228,11 @@ def date_note(text: str, created_at: float = 0.0, now: float | None = None) -> s
                     delta = (target - today).days
                     if delta >= 0:
                         if delta == 0:
-                            return "（每月一次，就是今天）"
+                            return f"（每月一次，就是今天 {target.isoformat()}）"
                         if delta <= 31:
-                            return f"（每月一次，下次还有 {delta} 天）"
+                            return (
+                                f"（每月一次，下次 {target.isoformat()}，还有 {delta} 天）"
+                            )
                         break
         return "（每月一次的事）"
 
@@ -216,14 +241,17 @@ def date_note(text: str, created_at: float = 0.0, now: float | None = None) -> s
         return ""
     delta = (target - today).days
     if delta == 0:
-        return "（就是今天）"
+        return f"（就是今天 {target.isoformat()}）"
     if 0 < delta <= 60:
-        return f"（还有 {delta} 天）"
+        return f"（还有 {delta} 天，{target.isoformat()}）"
     if -60 <= delta < 0:
         past = abs(delta)
         if any(w in t for w in _FUTURE_WORDS):
-            return f"（这个日子已经过去 {past} 天了，别再当成快到了）"
-        return f"（已经过去 {past} 天）"
+            return (
+                f"（这个日子已经过去 {past} 天了，别再当成快到了；"
+                f"那天是 {target.isoformat()}）"
+            )
+        return f"（已经过去 {past} 天，那天是 {target.isoformat()}）"
     return ""
 
 
@@ -311,4 +339,5 @@ __all__ = [
     "is_monthly",
     "mentioned_date",
     "date_note",
+    "set_monthly_hint",
 ]

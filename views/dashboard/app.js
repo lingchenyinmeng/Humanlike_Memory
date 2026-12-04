@@ -35,6 +35,195 @@
     return await api.apiGet(PREFIX + path, params || {});
   }
 
+  async function post(path, body) {
+    if (!api || !api.apiPost) throw new Error("桥接不支持 POST");
+    var d = await api.apiPost(PREFIX + path, body || {});
+    if (d && d.status && d.status !== "ok") throw new Error(d.message || "请求失败");
+    return d;
+  }
+
+  /* ================= 人物卡 ================= */
+  async function loadPersonCards() {
+    var box = $("personCards");
+    if (!box) return;
+    box.innerHTML = '<div class="empty">加载中…</div>';
+    try {
+      var d = await call("/persons");
+      var items = d.items || [];
+      var cnt = $("cntPC");
+      if (cnt) cnt.textContent = items.length;
+      if (!items.length) {
+        box.innerHTML = '<div class="empty">还没有人物卡</div>';
+        return;
+      }
+      box.innerHTML = items.map(function (it) {
+        var aliases = (it.aliases || []).map(function (a) {
+          return '<span class="alias-chip" data-key="' + esc(it.key) + '" data-alias="' + esc(a.text) + '">' +
+            esc(a.text) + '<em>' + esc(a.kind || "") + '</em><b class="alias-x" title="删掉这个叫法">×</b></span>';
+        }).join("");
+        var habits = it.habits || {};
+        var h = Object.keys(habits).map(function (k) {
+          return '<div class="row"><div class="k">' + esc(k) + '</div><div class="v">' + esc(habits[k]) + '</div></div>';
+        }).join("");
+        return '<div class="person-card">' +
+          '<div class="person-top"><b>' + esc(it.name) + '</b>' +
+          (it.relation ? '<span class="tag">' + esc(it.relation) + '</span>' : '') +
+          '<span class="muted">' + esc(it.updated_text || "") + '</span>' +
+          '<button class="ghost tiny pc-del" data-key="' + esc(it.key) + '">删</button></div>' +
+          '<div class="alias-row">' + (aliases || '<span class="muted small">还没有别称</span>') + '</div>' +
+          (h ? '<div class="person-habits">' + h + '</div>' : '') +
+          (it.notes ? '<div class="muted small">' + esc(it.notes) + '</div>' : '') +
+          '</div>';
+      }).join("");
+      each(box.querySelectorAll(".alias-x"), function (x) {
+        x.addEventListener("click", async function (e) {
+          e.stopPropagation();
+          var chip = x.parentNode;
+          try {
+            await post("/person/alias", {
+              person_key: chip.dataset.key, alias: chip.dataset.alias, action: "remove"
+            });
+            loadPersonCards();
+          } catch (err) { hint("删除别称失败：" + err.message, true); }
+        });
+      });
+      each(box.querySelectorAll(".pc-del"), function (b) {
+        b.addEventListener("click", async function () {
+          if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = "确认？"; return; }
+          try { await post("/person/delete", { person_key: b.dataset.key }); loadPersonCards(); }
+          catch (err) { hint("删除失败：" + err.message, true); }
+        });
+      });
+    } catch (e) {
+      box.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  async function savePersonCard() {
+    var name = ($("pcName").value || "").trim();
+    if (!name) { hint("先填名字", true); return; }
+    var aliases = ($("pcAlias").value || "")
+      .split(/[,，、\s]+/).filter(Boolean)
+      .map(function (t) { return { text: t, kind: "外号" }; });
+    var habits = ($("pcHabits").value || "").trim();
+    try {
+      await post("/person/update", {
+        person_key: name, name: name, aliases: aliases,
+        relation: ($("pcRelation").value || "").trim(), habits: habits
+      });
+      $("pcAlias").value = "";
+      hint("已保存：" + name);
+      loadPersonCards();
+    } catch (e) { hint("保存失败：" + e.message, true); }
+  }
+
+  /* ================= 知识库 ================= */
+  var kb = { page: 1, size: 20, kind: "", total: 0 };
+
+  async function loadKnowledge() {
+    var box = $("kbList");
+    if (!box) return;
+    box.innerHTML = '<div class="empty">加载中…</div>';
+    try {
+      var d = await call("/knowledge", { limit: kb.size, offset: (kb.page - 1) * kb.size, kind: kb.kind });
+      var items = d.items || [];
+      kb.total = d.total || 0;
+      var cnt = $("cntKB");
+      if (cnt) cnt.textContent = kb.total;
+      if (!items.length) {
+        box.innerHTML = '<div class="empty">还没有知识</div>';
+        $("kbPager").innerHTML = "";
+        return;
+      }
+      var label = { subject: "学科", person: "某人", skill: "技能", common: "常识" };
+      box.innerHTML = items.map(function (it) {
+        return '<div class="kb-card">' +
+          '<div class="kb-top"><span class="tag kind-' + esc(it.category) + '">' +
+          esc(label[it.category] || it.category) + '</span>' +
+          (it.subject ? '<span class="tag">' + esc(it.subject) + '</span>' : '') +
+          '<span class="muted">出现 ' + (it.mention_count || 0) + ' 次 · 把握 ' +
+          Math.round((it.confidence || 0) * 100) + '% · ' + esc(it.created_text || "") + '</span>' +
+          '<button class="ghost tiny kb-del" data-id="' + it.id + '">删</button></div>' +
+          '<div class="kb-text">' + esc(it.content) + '</div>' +
+          '</div>';
+      }).join("");
+      each(box.querySelectorAll(".kb-del"), function (b) {
+        b.addEventListener("click", async function () {
+          if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = "确认？"; return; }
+          try { await post("/knowledge/delete", { id: parseInt(b.dataset.id, 10) }); loadKnowledge(); }
+          catch (err) { hint("删除失败：" + err.message, true); }
+        });
+      });
+      var pages = Math.max(1, Math.ceil(kb.total / kb.size));
+      $("kbPager").innerHTML =
+        '<button class="ghost" data-p="' + Math.max(1, kb.page - 1) + '"' + (kb.page <= 1 ? " disabled" : "") + '>上一页</button>' +
+        '<span class="muted">' + kb.page + " / " + pages + "（共 " + kb.total + " 条）</span>" +
+        '<button class="ghost" data-p="' + Math.min(pages, kb.page + 1) + '"' + (kb.page >= pages ? " disabled" : "") + '>下一页</button>';
+      each($("kbPager").querySelectorAll("button"), function (b) {
+        b.addEventListener("click", function () { kb.page = parseInt(b.dataset.p, 10) || 1; loadKnowledge(); });
+      });
+    } catch (e) {
+      box.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  /* ================= 我不知道 ================= */
+  async function loadUnknowns() {
+    var box = $("unknownList");
+    if (!box) return;
+    box.innerHTML = '<div class="empty">加载中…</div>';
+    try {
+      var d = await call("/unknowns", { limit: 100 });
+      var items = d.items || [];
+      var cnt = $("cntUnk");
+      if (cnt) cnt.textContent = d.total || 0;
+      if (!items.length) {
+        box.innerHTML = '<div class="empty">暂时没有答不上来的事</div>';
+        return;
+      }
+      box.innerHTML = items.map(function (it) {
+        return '<div class="kb-card">' +
+          '<div class="kb-top"><span class="tag">被问 ' + (it.asked_count || 0) + ' 次</span>' +
+          '<span class="muted">' + esc(it.last_text || "") + '</span>' +
+          '<button class="ghost tiny unk-learn" data-topic="' + esc(it.topic) + '">已学会</button>' +
+          '<button class="ghost tiny unk-del" data-topic="' + esc(it.topic) + '">删</button></div>' +
+          '<div class="kb-text">' + esc(it.topic) + '</div>' +
+          (it.note ? '<div class="muted small">' + esc(it.note) + '</div>' : '') +
+          '</div>';
+      }).join("");
+      each(box.querySelectorAll(".unk-learn"), function (b) {
+        b.addEventListener("click", async function () {
+          try {
+            await post("/unknown/resolve", { topic: b.dataset.topic });
+            loadUnknowns();
+          } catch (err) { hint("标记失败：" + err.message, true); }
+        });
+      });
+      each(box.querySelectorAll(".unk-del"), function (b) {
+        b.addEventListener("click", async function () {
+          if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = "确认？"; return; }
+          try {
+            await post("/unknown/delete", { topic: b.dataset.topic });
+            loadUnknowns();
+          } catch (err) { hint("删除失败：" + err.message, true); }
+        });
+      });
+    } catch (e) {
+      box.innerHTML = '<div class="empty">加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  function bindExtra() {
+    var ur = $("unkRefresh");
+    if (ur) ur.addEventListener("click", loadUnknowns);
+    var s = $("pcSave");
+    if (s) s.addEventListener("click", savePersonCard);
+    var kr = $("kbRefresh");
+    if (kr) kr.addEventListener("click", loadKnowledge);
+    var kk = $("kbKind");
+    if (kk) kk.addEventListener("change", function () { kb.kind = this.value; kb.page = 1; loadKnowledge(); });
+  }
+
   /* ================= 统计 ================= */
   async function loadStats() {
     try {
@@ -914,12 +1103,21 @@
     if (av) av.hidden = name !== "activations";
     var sv = $("view-settings");
     if (sv) sv.hidden = name !== "settings";
+    var pv = $("view-personcards");
+    if (pv) pv.hidden = name !== "personcards";
+    var kv2 = $("view-knowledge");
+    if (kv2) kv2.hidden = name !== "knowledge";
+    var uv = $("view-unknowns");
+    if (uv) uv.hidden = name !== "unknowns";
     if (name === "memories") loadMemories();
     if (name === "people") loadPeople();
     if (name === "relations") loadRelations();
     if (name === "quality") loadQuality();
     if (name === "activations") loadActivations();
     if (name === "settings") loadSettings();
+    if (name === "personcards") loadPersonCards();
+    if (name === "knowledge") loadKnowledge();
+    if (name === "unknowns") loadUnknowns();
   }
 
   function bind() {
@@ -1000,6 +1198,7 @@
     api = window.AstrBotPluginView || window.AstrBotPluginPage || null;
     if (api && api.ready) { try { await api.ready(); } catch (e) {} }
     bind();
+    bindExtra();
     if (!ok || !api) {
       $("stats").innerHTML = '<div class="stat" style="grid-column:1/-1"><div class="k">页面桥接没加载成功</div>' +
         '<div class="v" style="font-size:13px">确认 AstrBot 4.24.2+，并从「插件 → 视图」入口打开</div></div>';

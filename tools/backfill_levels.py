@@ -18,7 +18,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.dirname(ROOT))
 sys.path.insert(0, ROOT)
 
-from astrbot_plugin_human_like_memory.core import levels  # noqa: E402
+from Humanlike_Memory.core import levels  # noqa: E402
 
 def _default_db() -> str:
     """默认库位置：插件目录 → 上一级 plugins → data/plugin_data/...（可用 HLM_DB 覆盖）"""
@@ -27,7 +27,7 @@ def _default_db() -> str:
         return env
     data_dir = os.path.dirname(os.path.dirname(ROOT))
     return os.path.join(
-        data_dir, "plugin_data", "astrbot_plugin_human_like_memory", "memory.db"
+        data_dir, "plugin_data", "Humanlike_Memory", "memory.db"
     )
 
 

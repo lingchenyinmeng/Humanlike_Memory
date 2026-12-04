@@ -25,10 +25,10 @@ sys.path.insert(0, PLUGIN_ROOT)
 
 import aiosqlite
 
-from astrbot_plugin_human_like_memory.core.classifier import classify_type
-from astrbot_plugin_human_like_memory.core.nature import resolve_nature, to_tier
-from astrbot_plugin_human_like_memory.core.people import PeopleStore
-from astrbot_plugin_human_like_memory.tools.migrate_from_livingmemory import (  # noqa: E402
+from Humanlike_Memory.core.classifier import classify_type
+from Humanlike_Memory.core.nature import resolve_nature, to_tier
+from Humanlike_Memory.core.people import PeopleStore
+from Humanlike_Memory.tools.migrate_from_livingmemory import (  # noqa: E402
     find_data_dir,
 )
 
@@ -45,7 +45,7 @@ def default_paths():
     data = find_data_dir()
     if not data:
         return None, None
-    base = os.path.join(data, "plugin_data", "astrbot_plugin_human_like_memory")
+    base = os.path.join(data, "plugin_data", "Humanlike_Memory")
     return os.path.join(base, "memory.db"), os.path.join(base, "people.db")
 
 
