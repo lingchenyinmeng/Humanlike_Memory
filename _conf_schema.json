@@ -15,7 +15,7 @@
     "description": "注入字数上限",
     "hint": "注入文本最多多少字，默认 400",
     "type": "int",
-    "default": 400
+    "default": 1500
   },
   "hot_memory_count": {
     "description": "热记忆条数",
@@ -27,7 +27,7 @@
     "description": "检索条数",
     "hint": "按关键词检索时最多返回几条，默认 5",
     "type": "int",
-    "default": 5
+    "default": 8
   },
   "summary_trigger_messages": {
     "description": "多少条消息触发总结",
@@ -199,9 +199,9 @@
   },
   "owner_name": {
     "description": "主人叫什么",
-    "hint": "用来认出「这条是不是主人说的」。迁移过来的老记忆没有 QQ 号，只有名字。",
+    "hint": "用来认出「这条是不是主人说的」。迁移过来的老记忆没有 QQ 号，只有名字。留空就只靠 QQ 号和「主人」这个词认。",
     "type": "string",
-    "default": "噩壤"
+    "default": ""
   },
   "tone_check_cooldown": {
     "description": "判断「感受变了吗」的冷却（秒）",
@@ -217,7 +217,7 @@
   },
   "bot_aliases": {
     "description": "机器人自己的别名",
-    "hint": "逗号分隔，比如「铃光,小光」。这些名字会被认成「我」，不会当成别人。",
+    "hint": "逗号分隔，比如「小明,小明酱」。这些名字会被认成「我」，不会当成别人。",
     "type": "string",
     "default": ""
   },
@@ -380,5 +380,101 @@
     "hint": "开启后，注入的记忆按「刚刚/今天/昨天/前几天/更早」分組，让她分得清刚发生和很久以前",
     "type": "bool",
     "default": true
+  },
+  "owner_aliases": {
+    "description": "主人的其他称呼",
+    "hint": "逗号分隔，比如「小明」。注入时这些名字会换成「你」（群聊里换成「主人」）",
+    "type": "string",
+    "default": ""
+  },
+  "normalize_names": {
+    "description": "注入时把名字换成人称",
+    "hint": "把机器人名字换成「我」、把主人名字换成「你」（群聊换成「主人」），让她别把记忆当成别人的事、也别用第三人称称呼主人",
+    "type": "bool",
+    "default": true
+  },
+  "hot_think_enabled": {
+    "description": "活化先思考一轮",
+    "hint": "想起一件事后，先让模型自己判断「现在该不该提、怎么说」，再决定注入什么；关掉就直接把记忆塞进上下文",
+    "type": "bool",
+    "default": true
+  },
+  "hot_think_timeout": {
+    "description": "活化思考超时（秒）",
+    "hint": "超过这个时间就跳过思考，直接按原样注入；别让一条消息卡太久",
+    "type": "int",
+    "default": 12
+  },
+  "hot_think_min_p": {
+    "description": "思考门槛（概率）",
+    "hint": "只有这次想起的概率 ≥ 这个值才单独思考一轮，低于就按原样注入，省一次模型调用。默认 0.5",
+    "type": "float",
+    "default": 0.5
+  },
+  "hot_think_cooldown": {
+    "description": "思考冷却（秒）",
+    "hint": "两次单独思考至少隔这么久，防止连续消息反复调模型。默认 20",
+    "type": "int",
+    "default": 20
+  },
+  "levels_enabled": {
+    "description": "记忆分级（0~5）",
+    "hint": "按重要度和类型给记忆定档：1 随口 / 3 平常 / 5 关键。模型和面板手改优先，规则只补没定过的",
+    "type": "bool",
+    "default": true
+  },
+  "review_enabled": {
+    "description": "定期复习（并入活化）",
+    "hint": "普通记忆按档位排复习：1 级 1 天、3 级 7 天、5 级 60 天。到点由活化通道自然提起，不另开通道",
+    "type": "bool",
+    "default": true
+  },
+  "review_spark": {
+    "description": "复习火花的强度",
+    "hint": "复习是弱提醒，别压过真正揪心的事。默认 0.32",
+    "type": "float",
+    "default": 0.32
+  },
+  "inject_dedup_enabled": {
+    "description": "跨轮注入去重",
+    "hint": "记住上几轮贴过哪几条，别连着好几轮都是同一批记忆",
+    "type": "bool",
+    "default": true
+  },
+  "inject_cooldown_hours": {
+    "description": "同一记忆重贴冷却（小时）",
+    "hint": "刚贴过的记忆多久内不再贴。默认 6",
+    "type": "int",
+    "default": 6
+  },
+  "inject_cursor_size": {
+    "description": "注入游标记住几条",
+    "hint": "每轮记下最近贴过的 id，默认 20",
+    "type": "int",
+    "default": 20
+  },
+  "supersede_enabled": {
+    "description": "新旧冲突留档",
+    "hint": "她说「我不喜欢猫」推翻「我喜欢猫」时，旧条归档不删，标上被谁取代",
+    "type": "bool",
+    "default": true
+  },
+  "supersede_mid_threshold": {
+    "description": "冲突判定下限",
+    "hint": "相似度到这个值以上、又出现否定冲突，才算「说法变了」。默认 0.55",
+    "type": "float",
+    "default": 0.55
+  },
+  "max_atoms_per_extract": {
+    "description": "一次最多抽多少条事实",
+    "hint": "宁少勿滥，默认 10（1~30）",
+    "type": "int",
+    "default": 10
+  },
+  "min_fact_len": {
+    "description": "事实最短字数",
+    "hint": "短于这个字数的不入库，默认 4",
+    "type": "int",
+    "default": 4
   }
 }

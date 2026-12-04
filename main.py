@@ -30,10 +30,13 @@ from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .core import activation
+from .core import classifier as classifier_mod
 from .core.classifier import build_atoms, extract_context, infer_fact_speaker
 from .core.emotion import classify_emotion
 from .core.nature import resolve_full
 from .core.conversation import ConversationStore
+from .core import injector as injector_mod
+from .core import levels
 from .core.injector import Injector, human_age
 from .core.cues import CueStore
 from .core.models import Atom, AtomStatus, Memory
@@ -143,6 +146,11 @@ class LingguangMemory(Star):
             _names.set_names(
                 bot_names=list(self._bot_names()),
                 owner_name=self.owner_name,
+                owner_aliases=[
+                    x.strip()
+                    for x in re.split(r"[,，、\s]+", str(self.conf.get("owner_aliases") or ""))
+                    if x.strip()
+                ],
             )
         except Exception as e:
             logger.debug(f"[human_like_mem] 名字配置失败: {e!r}")
@@ -576,7 +584,8 @@ class LingguangMemory(Star):
             if not seed:
                 continue
             try:
-                await self.store.seed_activation(
+                # 这条可能已经被排成「复习」了；火花优先级更高，直接顶掉
+                await self.store.upgrade_review_activation(
                     aid,
                     kind=seed["kind"],
                     spark=seed["spark"],
@@ -585,6 +594,27 @@ class LingguangMemory(Star):
                 )
             except Exception as e:
                 logger.debug(f"[human_like_mem] 挂火花失败: {e!r}")
+
+    def _review_not_due(self, row: dict) -> bool:
+        """复习种子还没到点 → 先别想起。"""
+        try:
+            next_at = float(row.get("next_at") or 0)
+        except (TypeError, ValueError):
+            next_at = 0.0
+        return next_at > 0 and next_at > time.time()
+
+    def _next_review_for(self, row: dict) -> float:
+        """命中之后排下一次复习；不是复习种子就返回 0（不动 next_at）。"""
+        try:
+            if not int(row.get("review") or 0):
+                return 0.0
+        except (TypeError, ValueError):
+            return 0.0
+        try:
+            lv = int(row.get("review_level") or 0) or int(row.get("level") or 0)
+        except (TypeError, ValueError):
+            lv = 3
+        return levels.next_review_at(lv, time.time())
 
     def _activation_params(self) -> dict:
         return {
@@ -618,6 +648,20 @@ class LingguangMemory(Star):
             self.conf.get("hot_relevance_weights") or activation.DEFAULT_RELEVANCE_WEIGHTS
         )
         return activation.relevance_factor(rel, spec)
+
+    async def _total_atoms_cached(self) -> int:
+        """记忆总条数（缓存 2 分钟），注入时告诉她「脑子里一共多少条」。"""
+        cache = getattr(self, "_total_atoms_cache", None)
+        now = time.time()
+        if cache and now - cache[0] < 120:
+            return cache[1]
+        try:
+            n = await self.store.count_atoms() if self.store is not None else 0
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 统计记忆总数失败: {e!r}")
+            n = 0
+        self._total_atoms_cache = (now, n)
+        return n
 
     # ---------- 定性 / 情绪：规则 + 模型兜底 ----------
 
@@ -685,7 +729,9 @@ class LingguangMemory(Star):
             ) + "。\n"
             f"emotion_who 是谁的情绪：me（{str(self.conf.get('bot_name') or '她自己')}）/ owner（主人）/ other（别人）。\n"
             "intensity 强度 0-1。\n"
-            '输出：[{"id":123,"nature":"tease","emotion":"hurt","emotion_who":"me","intensity":0.4}]\n\n'
+            "level 这条有多重要，0~5：0 不可忘 / 1 随口一句 / 2 细节 / 3 平常事实 / "
+            "4 在意的事 / 5 关键。拿不准就按 3。\n"
+            '输出：[{"id":123,"nature":"tease","emotion":"hurt","emotion_who":"me","intensity":0.4,"level":2}]\n\n'
             f"记忆：\n{lines}"
         )
         try:
@@ -731,6 +777,15 @@ class LingguangMemory(Star):
                         0.75,
                         {"who": who or "other", "intensity": intensity, "by": "llm"},
                     )
+                # 模型也参与定档（level_by=llm，之后规则不再覆盖）
+                try:
+                    lv = item.get("level")
+                    if lv is not None and str(lv).strip() != "":
+                        await self.store.set_level(
+                            aid, int(lv), by="llm", reason="模型判定"
+                        )
+                except (TypeError, ValueError):
+                    pass
                 await self.store.finish_classify(qid, True, f"{nature}/{emotion}")
                 done += 1
             except Exception as e:
@@ -808,6 +863,8 @@ class LingguangMemory(Star):
             logger.debug(f"[human_like_mem] 取热活化失败: {e!r}")
             return ""
         for r in rows:
+            if self._review_not_due(r):
+                continue
             imp = float(r.get("importance") or 0.5)
             cd = activation.cooldown_days(imp, cd_min=p_cfg["cd_min"], cd_max=p_cfg["cd_max"])
             p = (
@@ -830,17 +887,113 @@ class LingguangMemory(Star):
             if p <= 0 or random.random() >= p:
                 continue
             try:
-                await self.store.record_hit(int(r["atom_id"]))
+                await self.store.record_hit(
+                    int(r["atom_id"]), next_at=self._next_review_for(r)
+                )
             except Exception:
                 pass
             note = str(r.get("note") or "").strip()
             tail = f"（{note}）" if note else ""
-            return (
+            content = injector_mod.normalize_text(
+                str(r.get("content") or "")[:120],
+                is_group=not event.is_private_chat(),
+            )
+            dnote = ""
+            try:
+                dnote = activation.date_note(
+                    str(r.get("content") or ""),
+                    float(r.get("said_at") or 0.0) or time.time(),
+                    time.time(),
+                )
+            except Exception:
+                dnote = ""
+            # 先让她自己过一遍脑子：该不该提、怎么提
+            raw_block = (
                 "[你此刻突然想起]\n"
-                f"{str(r.get('content') or '')[:120]}{tail}\n"
+                f"{content}{dnote}{tail}\n"
+                "（这是你自己的事：「我」指你自己，「你」就是主人。别用第三人称说自己或他。）\n"
                 "想起就自然带一句，别硬提；不想提就略过，别解释为什么想起。"
             )
+            if bool(self.conf.get("hot_think_enabled", True)):
+                now_ts = time.time()
+                last_think = float(getattr(self, "_last_think_ts", 0.0) or 0.0)
+                cd = float(self.conf.get("hot_think_cooldown", 20) or 0)
+                min_p = float(self.conf.get("hot_think_min_p", 0.5) or 0)
+                if p < min_p or now_ts - last_think < cd:
+                    # 概率不高 / 刚想过一次 → 别为了一条记忆再调一次模型
+                    return raw_block
+                self._last_think_ts = now_ts
+                thought = await self._think_before_say(
+                    content=content + dnote + tail,
+                    event=event,
+                )
+                if thought is None:  # 思考失败 → 退回原样注入
+                    return raw_block
+                if not thought:  # 想过了，决定不说
+                    logger.debug(f"[human_like_mem] 想起了但决定不说: {content[:30]}")
+                    return ""
+                return (
+                    "[你心里刚浮起一念]\n"
+                    f"{thought}\n"
+                    "（顺着眼前的话自然带出来，一句就够；别说这是你刚想起的。）"
+                )
+            return raw_block
         return ""
+
+    async def _think_before_say(
+        self, *, content: str, event: AstrMessageEvent
+    ) -> "str | None":
+        """活化想起来之后，先让模型自己过一轮：要不要提、怎么提。
+
+        返回要说的话；空串 = 决定不说；None = 这步挂了（调用方退回原样注入）。
+        """
+        bot_name = str(self.conf.get("bot_name") or "我").strip() or "我"
+        try:
+            who = event.get_sender_name() or "对方"
+        except Exception:
+            who = "对方"
+        is_private = True
+        try:
+            is_private = bool(event.is_private_chat())
+        except Exception:
+            is_private = True
+        scene = "私聊" if is_private else "群聊（好几个人在）"
+        said = str(getattr(event, "message_str", "") or "")[:120]
+        prompt = (
+            f"现在是{scene}，{who}刚说了：{said or '（没说话/在群里刷着）'}\n"
+            f"你心里忽然浮现出这件事：{content}\n\n"
+            "先自己过一遍，别急着说：\n"
+            "1. 这件事跟眼前的话搭不搭？现在提会不会突兀？\n"
+            "2. 提出来是让他舒服，还是扫兴/催他/翻旧账？\n"
+            "3. 要提的话，一句话怎么说最自然？\n\n"
+            "只输出两种之一：\n"
+            "- 不想提，就只输出 SKIP\n"
+            "- 想提，就输出那一句话（不超过 30 字，你自己的口吻，别写「我想起」「我记得」）"
+        )
+        try:
+            provider = self.context.get_using_provider()
+            if provider is None:
+                return None
+            resp = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=prompt,
+                    system_prompt=(
+                        f"你是{bot_name}。你正跟人聊天，心里冒出一件旧事，"
+                        "先想想该不该提，再决定说不说。"
+                    ),
+                    contexts=[],
+                ),
+                timeout=float(self.conf.get("hot_think_timeout", 12) or 12),
+            )
+            text = str(getattr(resp, "completion_text", "") or "").strip()
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 活化思考失败，退回直接注入: {e!r}")
+            return None
+        if not text or text.upper().startswith("SKIP"):
+            return ""
+        # 去掉偶发的引号/前缀
+        text = text.strip().strip("\"'“”「」")
+        return text[:80]
 
     async def _cold_sparks(self) -> None:
         """空闲时突然想起一条，可能主动发条消息。"""
@@ -880,6 +1033,8 @@ class LingguangMemory(Star):
             logger.debug(f"[human_like_mem] 取冷活化失败: {e!r}")
             return
         for r in rows:
+            if self._review_not_due(r):
+                continue
             imp = float(r.get("importance") or 0.5)
             cd = activation.cooldown_days(imp, cd_min=cfg["cd_min"], cd_max=cfg["cd_max"])
             p = (
@@ -912,9 +1067,21 @@ class LingguangMemory(Star):
         note = str(act.get("note") or "").strip()
         if not content:
             return
+        content = injector_mod.normalize_text(content, is_group=False)
+        try:
+            dnote = activation.date_note(
+                str(act.get("content") or ""),
+                float(act.get("said_at") or 0.0) or time.time(),
+                time.time(),
+            )
+        except Exception:
+            dnote = ""
         prompt = (
-            f"你此刻闲着，突然想起一件事：{content}"
+            f"你此刻闲着，突然想起一件事：{content}{dnote}"
             + (f"（{note}）" if note else "")
+            + "\n（这是你自己的事：「我」指你自己，「你」就是正在看这条消息的主人；"
+            "别用第三人称说自己或他。日子已经过去的，就按「过完了、还挺高兴」来说，"
+            "别再说「快到了」。）"
             + "\n\n要不要主动找主人说一句？自然点，像随口提起，不超过 40 个字；"
             "不想说就只回 SKIP。"
         )
@@ -933,7 +1100,9 @@ class LingguangMemory(Star):
             logger.warning(f"[human_like_mem] 主动想起生成失败: {e!r}")
             return
         try:
-            await self.store.record_hit(int(act["atom_id"]))
+            await self.store.record_hit(
+                int(act["atom_id"]), next_at=self._next_review_for(act)
+            )
         except Exception:
             pass
         if not text or text.upper().startswith("SKIP") or len(text) > 120:
@@ -1331,7 +1500,7 @@ class LingguangMemory(Star):
         source = "group" if mem.is_group else "private"
         said_at = float(msgs[-1].get("create_time") or time.time()) if msgs else time.time()
 
-        # 逐条事实归属说话人：总结器被要求写成「噩壤说…」「鲸宝说他…」，
+        # 逐条事实归属说话人：总结器被要求写成「某某说…」这种第三人称，
         # 按 fact 开头的名字推断是谁说的，不再整段都算第一个人说的。
         name_map: dict[str, tuple[str, str]] = {}
         bot_id = ""
@@ -1347,11 +1516,39 @@ class LingguangMemory(Star):
         if self.owner_name and self.owner_id:
             name_map.setdefault(self.owner_name, (self.owner_id, self.owner_name))
         fact_who: dict[str, tuple[str, str]] = {}
+        bot_name_set = set(self._bot_names()) | {bot_name}
+        expanded_facts: list[str] = []
         for fact in mem.key_facts:
-            fact_who[fact] = infer_fact_speaker(
-                fact, name_map=name_map, default=(who_id, who_name),
-                bot_id=bot_id, bot_name=bot_name,
+            # 一条事实里混了好几个人说的话 → 拆开，一人一条，
+            # 免得整条都记成第一个说话人的（她就是因此把自己的话当成别人的）
+            segs = classifier_mod.split_fact_speakers(
+                fact, names=name_map, bot_names=bot_name_set
             )
+            if len(segs) > 1:
+                for spk, seg in segs:
+                    expanded_facts.append(seg)
+                    if not spk:
+                        fact_who[seg] = infer_fact_speaker(
+                            fact, name_map=name_map, default=(who_id, who_name),
+                            bot_id=bot_id, bot_name=bot_name,
+                        )
+                    elif spk in name_map:
+                        fact_who[seg] = name_map[spk]
+                    elif spk == "我" or spk == bot_name:
+                        fact_who[seg] = (bot_id, bot_name or "我")
+                    else:
+                        fact_who[seg] = infer_fact_speaker(
+                            seg, name_map=name_map, default=(who_id, who_name),
+                            bot_id=bot_id, bot_name=bot_name,
+                        )
+            else:
+                expanded_facts.append(fact)
+                fact_who[fact] = infer_fact_speaker(
+                    fact, name_map=name_map, default=(who_id, who_name),
+                    bot_id=bot_id, bot_name=bot_name,
+                )
+        if expanded_facts:
+            mem.key_facts = expanded_facts
 
         # 上下文
         ctx = extract_context(
@@ -1390,6 +1587,9 @@ class LingguangMemory(Star):
             topic=",".join(mem.topics[:1]),
             fact_who=fact_who,
             bot_names=[bot_name],
+            owner_private=bool(
+                source == "private" and self.owner_id and who_id == str(self.owner_id)
+            ),
         )
         # 相关性：这句话是不是对我说的 / 和我有没有关系
         try:
@@ -1688,7 +1888,7 @@ class LingguangMemory(Star):
     async def _read_boundaries(self) -> list[str]:
         """读人格核心层的底线清单。
 
-        铃光：『你教我的那些底线，还有我怕的东西，得能拦下不该记的。
+        人格层里那句：『你教我的那些底线，还有我怕的东西，得能拦下不该记的。
         不能别人喂一句什么，就都照收。』
         """
         pdb = self._find_personality_db()
@@ -1760,7 +1960,7 @@ class LingguangMemory(Star):
     async def _apply_boundary_veto(self, atoms: list[Atom]) -> list[Atom]:
         """人格一票否决：踩底线的记忆不入库。
 
-        注意：是**丢掉**，不是标记。铃光说的是「拦下不该记的」——
+        注意：是**丢掉**，不是标记。人格层说的是「拦下不该记的」——
         留一条"被否决过"的记录在库里，等于没拦住。
         """
         boundaries = await self._read_boundaries()
@@ -1919,7 +2119,21 @@ class LingguangMemory(Star):
                 if is_full
                 else int(self.conf.get("unrelated_hot_count", 2) or 2)
             )
-            cold_n = int(self.conf.get("recall_top_k", 5) or 5)
+            cold_n = int(self.conf.get("recall_top_k", 8) or 8)
+
+            # 注入游标：上几轮贴过的别再贴，冷却期内的也跳过
+            session_key = str(event.unified_msg_origin or "")
+            dedup_on = bool(self.conf.get("inject_dedup_enabled", True))
+            exclude: set[int] = set()
+            if dedup_on:
+                try:
+                    exclude = set(await self.store.load_inject_cursor(session_key))
+                    exclude |= await self.store.recent_injected_ids(
+                        session_key,
+                        float(self.conf.get("inject_cooldown_hours", 6) or 6),
+                    )
+                except Exception as e:
+                    logger.debug(f"[human_like_mem] 读注入游标失败: {e!r}")
 
             # 三层回想：热 + 冷（长期库 + 暂存区，search_atoms 已含 candidate）
             hot = await self.store.hot_atoms(query=query, hours=48, limit=hot_n)
@@ -1928,6 +2142,12 @@ class LingguangMemory(Star):
                 if query and cold_n
                 else []
             )
+            if exclude:
+                hot_f = [a for a in hot if a.atom_id not in exclude]
+                cold_f = [a for a in cold if a.atom_id not in exclude]
+                # 全被冷却掉了就别硬空着：这一轮放开限制，不然她会"失忆"
+                if hot_f or cold_f:
+                    hot, cold = hot_f, cold_f
             merged: list[Atom] = []
             seen: set[int] = set()
             for a in (hot + cold):
@@ -1954,9 +2174,27 @@ class LingguangMemory(Star):
                 merged,
                 is_group=is_group,
                 owner_id=self.owner_id,
-                max_chars=int(self.conf.get("inject_max_chars", 400) or 400),
+                max_chars=int(self.conf.get("inject_max_chars", 1500) or 1500),
                 tones=tones,
+                total_atoms=await self._total_atoms_cached(),
             )
+            # 记下这一轮真贴了哪几条：下一轮别再贴同样的
+            if dedup_on:
+                rendered = [
+                    int(x)
+                    for x in (getattr(self.injector, "last_rendered_ids", None) or [])
+                    if x
+                ]
+                if rendered:
+                    try:
+                        await self.store.mark_injected(rendered)
+                        await self.store.save_inject_cursor(
+                            session_key,
+                            rendered,
+                            keep=int(self.conf.get("inject_cursor_size", 20) or 20),
+                        )
+                    except Exception as e:
+                        logger.debug(f"[human_like_mem] 写注入游标失败: {e!r}")
             # 按六条规则决定要不要补人际关系
             try:
                 rel_text = await self._maybe_relations(query, merged)

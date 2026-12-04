@@ -150,14 +150,20 @@ def dedupe_by_similarity(
     """按内容相似度去重，保留分数最高的那条。
 
     items: [(score, content, payload)]
+
+    「我喜欢猫」和「我不喜欢猫」字面像、意思相反，不能互相去重。
     """
     import difflib
+
+    from .store import negation_conflict
 
     kept: list[tuple[float, str, object]] = []
     for score, content, payload in sorted(items, key=lambda x: x[0], reverse=True):
         norm = _clean(content).lower()
         dup = False
         for _, kept_content, _ in kept:
+            if negation_conflict(content, kept_content):
+                continue
             other = _clean(kept_content).lower()
             if norm == other:
                 dup = True

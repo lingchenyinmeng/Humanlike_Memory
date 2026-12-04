@@ -82,14 +82,46 @@ def time_bucket(ts: float, now: float | None = None) -> str:
 TIME_BUCKET_ORDER = ("刚刚", "今天", "昨天", "前几天", "更早")
 
 
-def format_atom(atom: Atom, now: float | None = None) -> str:
+def normalize_text(text: str, *, is_group: bool = False) -> str:
+    """把记忆里的名字换成人称：她自己 →「我」，主人 → 私聊「你」/ 群聊「主人」。
+
+    记忆是第三者视角写的（「某某说机器人的生日是某月某日」），
+    直接塞给模型，她会当成别人的事、还会用第三人称称呼正在说话的人。
+    换算后人称和注入说明一致：「我」= 她自己，「你」= 正在跟她说话的人。
+    """
+    from . import names  # 延迟导入，避免循环
+
+    t = str(text or "")
+    if not t:
+        return t
+    for n in sorted(names.bot_names(), key=len, reverse=True):
+        if n and n in t:
+            t = t.replace(n, "我")
+    owner_to = "主人" if is_group else "你"
+    for n in sorted(names.owner_names(), key=len, reverse=True):
+        if n and n != owner_to and n in t:
+            t = t.replace(n, owner_to)
+    return t
+
+
+def format_atom(
+    atom: Atom,
+    now: float | None = None,
+    *,
+    is_group: bool = False,
+    normalize: bool = True,
+    date_hint: bool = True,
+) -> str:
     """一条记忆 → 一行带时间锚点的文本。"""
     now = now or time.time()
     when = time.strftime("%m-%d %H:%M", time.localtime(atom.create_time or now))
     age = human_age(atom.create_time, now)
-    content = str(atom.content or "")
-    # content 里已经写了「噩壤说…」就别再加一遍发言人
-    who = f"{atom.who_name}：" if atom.who_name and not content.startswith(atom.who_name) else ""
+    raw_content = str(atom.content or "")
+    content = normalize_text(raw_content, is_group=is_group) if normalize else raw_content
+    # content 里已经写了说话人，就别再加一遍
+    raw_who = str(atom.who_name or "")
+    who_name = normalize_text(raw_who, is_group=is_group) if normalize else raw_who
+    who = f"{who_name}：" if who_name and not content.startswith(who_name) else ""
     nature = {
         "joke": "玩笑", "joke_guess": "多半是玩笑", "scold": "真骂", "blame": "批评",
         "tease": "调侃", "praise": "夸奖", "request": "嘱托", "promise": "承诺",
@@ -106,7 +138,15 @@ def format_atom(atom: Atom, now: float | None = None) -> str:
         emo_cn = ""
     parts = [p for p in (nature, emo_cn) if p]
     tag = f"（{'·'.join(parts)}）" if parts else ""
-    return f"- {who}{content}{tag}  — {when}（{age}）"
+    dnote = ""
+    if date_hint:
+        try:
+            from .activation import date_note
+
+            dnote = date_note(raw_content, atom.create_time or now, now)
+        except Exception:
+            dnote = ""
+    return f"- {who}{content}{dnote}{tag}  — {when}（{age}）"
 
 
 class Injector:
@@ -114,6 +154,8 @@ class Injector:
 
     def __init__(self, config: dict | None = None):
         self.config = config or {}
+        # 上一轮真正拼进文本的原子 id（注入游标用）
+        self.last_rendered_ids: list[int] = []
 
     @staticmethod
     def _format_tones(
@@ -157,6 +199,7 @@ class Injector:
         owner_id: str = "",
         max_chars: int = 400,
         tones: list[dict] | None = None,
+        total_atoms: int = 0,
     ) -> str:
         """生成注入文本。空列表返回空串。
 
@@ -164,6 +207,26 @@ class Injector:
         """
         now = time.time()
         cold = float(self.config.get("dormant_recall_penalty", 0.3) or 0.3)
+        norm = bool(self.config.get("normalize_names", True))
+        use_levels = bool(self.config.get("levels_enabled", True))
+        self.last_rendered_ids = []
+
+        def fmt(a: Atom) -> str:
+            self.last_rendered_ids.append(int(getattr(a, "atom_id", 0) or 0))
+            return format_atom(a, now, is_group=is_group, normalize=norm)
+
+        def rank(items: list[Atom]) -> list[Atom]:
+            """同段内按「档位高→时间新」排，档位一样再看时间。"""
+            if not use_levels:
+                return sorted(items, key=lambda x: float(x.create_time or 0), reverse=True)
+            return sorted(
+                items,
+                key=lambda x: (
+                    int(getattr(x, "level", 0) or 0),
+                    float(x.create_time or 0),
+                ),
+                reverse=True,
+            )
 
         rules: list[Atom] = []
         teachings: list[Atom] = []
@@ -203,18 +266,18 @@ class Injector:
         lines: list[str] = []
         if rules:
             lines.append("主人定下的规矩（要一直守）：")
-            lines.extend(format_atom(a, now) for a in rules[:5])
+            lines.extend(fmt(a) for a in rank(rules)[:5])
         if teachings:
             lines.append("你被教过该怎么说：")
-            lines.extend(format_atom(a, now) for a in teachings[:3])
+            lines.extend(fmt(a) for a in rank(teachings)[:3])
         if promises:
             lines.append("你们之间有过这些约定：")
-            lines.extend(format_atom(a, now) for a in promises[:3])
+            lines.extend(fmt(a) for a in rank(promises)[:3])
         if praise or blame:
             lines.append(f"他对你的态度：夸过 {praise} 次、批评过 {blame} 次")
         grouped = False
         if extras:
-            items = extras[:6]
+            items = rank(extras)[:6]
             grouped = bool(self.config.get("time_group", True)) and len(items) >= 2
             if grouped:
                 buckets: dict[str, list[Atom]] = {}
@@ -225,10 +288,10 @@ class Injector:
                     got = buckets.get(key)
                     if got:
                         lines.append(f"〔{key}〕")
-                        lines.extend(format_atom(a, now) for a in got)
+                        lines.extend(fmt(a) for a in rank(got))
             else:
                 lines.append("最近的事：")
-                lines.extend(format_atom(a, now) for a in items)
+                lines.extend(fmt(a) for a in items)
 
         tone_block = self._format_tones(
             tones or [], me_name=str(self.config.get("bot_name") or "我")
@@ -242,18 +305,31 @@ class Injector:
             f"（现在是 {time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}，"
             "下面都发生在过去）\n"
             + (
+                f"（你一共存了 {int(total_atoms)} 段记忆，这里只挑跟此刻最相关的几条；"
+                "看着少是正常的，不是没存进去。查总数用 memory_status）\n"
+                if int(total_atoms or 0) > 0
+                else ""
+            )
+            + (
                 "（按时间分组：「刚刚/今天」是刚发生的，「更早」是以前的；"
                 "别把很久以前的事当成刚发生的）\n"
                 if grouped
                 else ""
             )
             + "注：下面记忆里的「我」= 你自己，「你」= 正在跟你说话的人；"
-            "用户发来的话里，「我」是用户自己、「你」是你。两边人称别搞反。\n"
+            "名字已经换成「我/你」，别用第三人称称呼自己或对方。\n"
+            "（一段记忆里可能有好几个人的话，按句子看是谁在说，"
+            "别把引号里的整句都当成对方说的。）\n"
         )
         tail = "\n[这些是背景，别机械复述，也别说「我记得」「你说过」；自然用。]"
         body = head + "\n".join(lines) + tail
         if len(body) > max_chars:
-            body = body[: max_chars - 1] + "…]"
+            cut = body[: max_chars - 1]
+            # 尽量在整行处截断，别把一句话切一半
+            nl = cut.rfind("\n")
+            if nl > len(cut) // 2:
+                cut = cut[:nl]
+            body = cut + "\n…]"
         # 底色排最前，单独占额度，不跟事件记忆抢
         if tone_block:
             return tone_block + "\n\n" + body if body else tone_block

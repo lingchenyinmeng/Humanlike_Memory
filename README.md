@@ -147,7 +147,7 @@
 
 | 项 | 默认 | 说明 |
 |---|---|---|
-| `owner_qq` / `owner_name` | 空 / 噩壤 | 主人是谁（QQ 号或名字） |
+| `owner_qq` / `owner_name` | 空 / 空 | 主人是谁（QQ 号或名字） |
 | `staging_ttl_hours` | 48 | 暂存区存活多久 |
 | `importance_drop_threshold` | 0.3 | 低于此值直接不记 |
 | `dormant_keep_days` | 7 | 待定保留几天后删 |
@@ -228,7 +228,7 @@ python tools/build_embeddings.py
 
 建完重载插件，日志出现「语义检索已启用」即成。之后新记忆自动补向量。
 
-**黑话挖掘**（能挖出「沅姐」「鲸宝」这类圈子词）：
+**黑话挖掘**（能挖出群里自己造的那些词）：
 
 ```bash
 # 必须用 AstrBot 的 venv（系统 Python 没有 jieba）

@@ -37,10 +37,10 @@ REL_TYPES: tuple[str, ...] = (
 TAG_KINDS: tuple[str, ...] = ("qq", "real_name", "nickname", "alias", "group_card")
 
 # 来源与可信度
-# 「我」是中心节点：所有关系至少一端是铃光
+# 「我」是中心节点：所有关系至少一端是机器人
 ME_ID = "me"
 # 默认值故意用中性词。发布版让使用者配 `bot_name` / `bot_aliases`，
-# 不写死某个角色名——不然别人装上去还是叫铃光。
+# 不写死某个角色名——换个人装上去还能用。
 ME_NAME = "我"
 ME_ALIASES = ("我",)
 
@@ -298,7 +298,7 @@ class PeopleStore:
                 "VALUES (?, ?, ?, 0, ?, 0, 1.0, 'active', 1)",
                 (ME_ID, time.time(), f"{self.me_name}自己", time.time()),
             )
-            # 名字也挂上，方便「铃光」被 resolve 到 me
+            # 名字也挂上，方便机器人自己的名字被 resolve 到 me
             # 先查有没有，避免重复插入（person_tags 没有唯一约束）
             for _alias in self.me_aliases:
                 cur = await db.execute(

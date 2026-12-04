@@ -19,6 +19,7 @@ from astrbot.api.web import json_response, request
 
 from .emotion import emotion_cn
 from .injector import human_age as _human_age_core
+from .levels import level_cn as _level_cn
 
 PLUGIN_NAME = "astrbot_plugin_human_like_memory"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
@@ -133,6 +134,13 @@ def _atom_row(atom) -> dict[str, Any]:
         "topic": atom.topic,
         "reinforce": int(atom.reinforce_count or 0),
         "memory_id": atom.memory_id,
+        "level": int(getattr(atom, "level", 0) or 0),
+        "level_cn": _level_cn(int(getattr(atom, "level", 0) or 0)),
+        "level_reason": str(getattr(atom, "level_reason", "") or ""),
+        "level_by": str(getattr(atom, "level_by", "") or ""),
+        "superseded_by": int(getattr(atom, "superseded_by", 0) or 0),
+        "superseded_at": float(getattr(atom, "superseded_at", 0) or 0),
+        "last_injected_at": float(getattr(atom, "last_injected_at", 0) or 0),
     }
 
 
@@ -647,6 +655,16 @@ class PageApi:
                 who_name=body.get("who_name"),
                 status=body.get("status"),
             )
+            # 分级：面板上手动定档（level_by=owner，之后规则不再覆盖）
+            lv = body.get("level")
+            if lv is not None and str(lv).strip() != "":
+                try:
+                    level_ok = await store.set_level(
+                        aid, int(lv), by="owner", reason=str(body.get("level_reason") or "面板手改")
+                    )
+                    ok = bool(ok) or bool(level_ok)
+                except (TypeError, ValueError):
+                    pass
             return json_response(
                 {"status": "ok" if ok else "error", "message": "" if ok else "没有可改的字段"}
             )

@@ -658,7 +658,7 @@
       var d = await call("/relations", { limit: 200 });
       var items = d.items || [];
       if (!items.length) {
-        box.innerHTML = '<div class="empty">还没有记过关系。跟她说「鲸宝是我朋友」试试</div>';
+        box.innerHTML = '<div class="empty">还没有记过关系。跟她说「小明是我朋友」试试</div>';
         return;
       }
       box.innerHTML = items.map(function (r) {

@@ -142,6 +142,91 @@ def days_until(text: str, now: float | None = None) -> int | None:
     return None
 
 
+_MONTHLY = re.compile(r"每(?:个)?月|每月一次|月月|月的")
+_DAY_OF_MONTH = re.compile(r"(\d{1,2})\s*[日号]")
+
+
+def is_monthly(text: str) -> bool:
+    """这条记忆说的是不是「每月一次」的事。"""
+    return bool(_MONTHLY.search(str(text or "")))
+
+
+def mentioned_date(text: str, created_at: float = 0.0) -> date | None:
+    """记忆里提到的日期；只有月日时，按记忆那年的年份补全。
+
+    这样「11月1日」写在 2026-10 的记忆里，指的就是 2026-11-01，
+    而不是被当成「明年的 11 月 1 日」。
+    """
+    t = str(text or "")
+    if not t:
+        return None
+    m = _DATE_ABS.search(t)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    m = _DATE_MD.search(t) or _DATE_SLASH.search(t)
+    if m:
+        mo, dd = int(m.group(1)), int(m.group(2))
+        base = created_at or time.time()
+        year = datetime.fromtimestamp(float(base)).year
+        try:
+            return date(year, mo, dd)
+        except ValueError:
+            return None
+    return None
+
+
+_FUTURE_WORDS = ("快到了", "还有", "就要", "马上", "期待", "下次", "准备过")
+
+
+def date_note(text: str, created_at: float = 0.0, now: float | None = None) -> str:
+    """给记忆里的日期补一句「还有几天 / 已经过去几天」，防止把旧事当成还没发生。"""
+    now_ts = time.time() if now is None else float(now)
+    today = datetime.fromtimestamp(now_ts).date()
+    t = str(text or "")
+    if not t:
+        return ""
+
+    # 每月一次的（比如她每月过一次生日）
+    if is_monthly(t):
+        m = _DAY_OF_MONTH.search(t)
+        if m:
+            day = int(m.group(1))
+            if 1 <= day <= 31:
+                for add in (0, 1):
+                    y = today.year + (1 if today.month + add > 12 else 0)
+                    mo = (today.month + add - 1) % 12 + 1
+                    try:
+                        target = date(y, mo, day)
+                    except ValueError:
+                        continue
+                    delta = (target - today).days
+                    if delta >= 0:
+                        if delta == 0:
+                            return "（每月一次，就是今天）"
+                        if delta <= 31:
+                            return f"（每月一次，下次还有 {delta} 天）"
+                        break
+        return "（每月一次的事）"
+
+    target = mentioned_date(t, created_at)
+    if target is None:
+        return ""
+    delta = (target - today).days
+    if delta == 0:
+        return "（就是今天）"
+    if 0 < delta <= 60:
+        return f"（还有 {delta} 天）"
+    if -60 <= delta < 0:
+        past = abs(delta)
+        if any(w in t for w in _FUTURE_WORDS):
+            return f"（这个日子已经过去 {past} 天了，别再当成快到了）"
+        return f"（已经过去 {past} 天）"
+    return ""
+
+
 def date_proximity_factor(days: int | None) -> float:
     """离得越近，倍率越高；过了就压低。"""
     if days is None:
@@ -223,4 +308,7 @@ __all__ = [
     "DEFAULT_RELEVANCE_WEIGHTS",
     "parse_weights",
     "relevance_factor",
+    "is_monthly",
+    "mentioned_date",
+    "date_note",
 ]

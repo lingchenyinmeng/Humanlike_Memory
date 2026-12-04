@@ -23,11 +23,18 @@ SYSTEM_PROMPT = """你在帮「{bot_name}」整理记忆。下面是刚刚发生
 要求：
 1. 用第一人称回顾，但必须写清**谁说了什么**。别人的话不能写成「我」说的。
    写「某人A让我别啰嗦」「某人B说他今天很困」这种，不要写「我们聊了很多」。
+1.1 **一条事实只说一个人**。他说完我又回，就拆成两条：
+   「某人A说谢谢改动」「我说不用谢，这几处是我自己踩坑改出来的」——
+   不要写成一条「某人A说谢谢，我说不用谢，某人A又说…」。
+1.2 **引号里的话，前面必须写是谁说的**：「他说「…」」「我问「…」」。
+   没有说话人的引号句不要写——不然回头看会分不清那句话是谁的。
 2. 时间：把「今天」「明天」「昨天」这类说法换成具体日期。
    注意「明天」是消息发出那天的**下一天**，不要写成当天。
 3. 区分「明确要求」和「随口一句」：只有带「以后」「每次」「记得」「必须」这类才算正经要求。
 4. 你自己说过的话也要记，别只记别人对你说了什么。
 5. 不写流水账，写清这件事的结论和关键事实。
+6. **下面这些不算事实，别抽**：问句（「你今天累不累？」）、假设（「如果…」「要是…」）、
+   听说/据说、对方随口应的一句「嗯/哈哈」、纯寒暄。一次最多 10 条，宁少勿滥。
 
 只输出一个 JSON 对象，不要解释：
 {
@@ -141,7 +148,8 @@ class Summarizer:
             )
 
         summary = str(data.get("summary") or "").strip()
-        key_facts = [str(x).strip() for x in (data.get("key_facts") or []) if str(x).strip()]
+        raw_facts = [str(x).strip() for x in (data.get("key_facts") or []) if str(x).strip()]
+        key_facts = self._filter_facts(raw_facts)
         try:
             importance = float(data.get("importance", 0.5))
         except (TypeError, ValueError):
@@ -168,6 +176,44 @@ class Summarizer:
             f"[human_like_mem] 总结完成: {len(key_facts)} 条事实, 重要性 {importance:.2f}"
         )
         return mem
+
+    def _filter_facts(self, facts: list[str]) -> list[str]:
+        """抽取克制：宁少勿滥。
+
+        问句、假设、听说、太短的、纯语气的一律不要；
+        条数有上限（默认 10，钳 1~30）。
+        """
+        try:
+            max_n = int(self.config.get("max_atoms_per_extract", 10) or 10)
+        except (TypeError, ValueError):
+            max_n = 10
+        max_n = max(1, min(30, max_n))
+        try:
+            min_len = int(self.config.get("min_fact_len", 4) or 4)
+        except (TypeError, ValueError):
+            min_len = 4
+
+        out: list[str] = []
+        seen: set[str] = set()
+        for fact in facts or []:
+            t = str(fact or "").strip().strip("，,。.；;！! ")
+            if len(t) < min_len:
+                continue
+            if t.endswith("?") or t.endswith("？"):
+                continue
+            if t.startswith(("听说", "据说", "可能", "也许", "或许", "假如", "如果", "要是")):
+                continue
+            key = re.sub(r"[\s，,。.；;！!？?]+", "", t)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append(t)
+            if len(out) >= max_n:
+                break
+        dropped = len(facts or []) - len(out)
+        if dropped:
+            logger.debug(f"[human_like_mem] 抽取克制：丢掉 {dropped} 条低价值事实")
+        return out
 
     @staticmethod
     def _parse(raw: str) -> dict | None:

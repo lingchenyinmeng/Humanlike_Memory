@@ -24,7 +24,7 @@ _TYPE_RULES: list[tuple[str, float, str]] = [
     # 承诺：我答应/保证/说好 + 对象
     ("promise", 1.0, r"(?:我|{BOT})[^。！？]{0,10}(?:答应|承诺|说好|保证|一定|会)(?:你|他|她|以后|要)"),
     ("promise", 0.8, r"(?:答应你|答应过你|保证不|承诺过|说好不)"),
-    # 夸：对象得是铃光/你/她 + 夸词（不能只是「喜欢某物」）
+    # 夸：对象得是机器人/你/她 + 夸词（不能只是「喜欢某物」）
     ("praise", 1.0, r"(?:你|{BOT}|她)[^。！？]{0,10}(?:真|太|挺|好|很|最)*(?:可爱|厉害|聪明|好看|棒|优秀|靠谱|乖|真好|真行)"),
     ("praise", 0.7, r"(?:夸|表扬|称赞)(?:你|我|{BOT})"),
     # 骂：对象得是人 + 骂词
@@ -119,7 +119,7 @@ def classify_subtype(mtype: str, text: str, *, layer: str = "") -> str:
     if mtype == MType.BLAME.value:
         return "identity" if _has(_IDENTITY_WORDS, t) else "behavior"
     if mtype == MType.FACT.value:
-        # 属性：句首像人名 + 属性词（"鲸宝喜欢…"「噩壤的生日是…」）
+        # 属性：句首像人名 + 属性词（「小明喜欢…」「张三的生日是…」）
         if _has(r"^(?:[一-龥A-Za-z0-9_~ ]{2,12})(?:是|叫|喜欢|讨厌|擅长|生日|年龄|职业|住|外号)", t):
             return "trait"
         # 关系：谁和谁
@@ -149,7 +149,7 @@ def classify_layer(
     """判 layer（谁对谁）。
 
     之前两个坑（2026-11-19 修）：
-    1. 只认「铃光/我」当目标，别人说主人的事（other→owner）没有这一档，全掉进 other_to_other。
+    1. 只认「机器人名/我」当目标，别人说主人的事（other→owner）没有这一档，全掉进 other_to_other。
     2. 名字只在句首（startswith）才算提到，名字在中间 / 用代称就漏了，群聊默认 other_to_other。
     现在：整句找「不是说话人的第一个名字」当目标，补上 other_to_owner。
     """
@@ -202,7 +202,7 @@ def classify_layer(
             return "owner_to_me"
         if target_is_owner:
             return "owner_to_other"
-        # 点到具体「别人」→ 对别人；什么都没点 → 默认对铃光
+        # 点到具体「别人」→ 对别人；什么都没点 → 默认对机器人
         if target_sid:
             return "owner_to_other"
         return "owner_to_me"
@@ -216,6 +216,86 @@ def classify_layer(
     return "other_to_me"
 
 
+_SPEAK_VERB = r"(?:说|问|回|答|讲|喊|劝|提醒|告诉|道)"
+
+
+_QUOTE_PAIRS = {"「": "」", "『": "』", "“": "”", "（": "）", "(": ")"}
+
+
+def _split_outside_quotes(text: str) -> list[str]:
+    """按逗号/分号切句，但引号里的逗号不切。"""
+    out: list[str] = []
+    buf: list[str] = []
+    stack: list[str] = []
+    for ch in str(text or ""):
+        if ch in _QUOTE_PAIRS:
+            stack.append(_QUOTE_PAIRS[ch])
+        elif stack and ch == stack[-1]:
+            stack.pop()
+        buf.append(ch)
+        if ch in "，,；;" and not stack:
+            out.append("".join(buf))
+            buf = []
+    if buf:
+        out.append("".join(buf))
+    return [s for s in out if s.strip()]
+
+
+def split_fact_speakers(
+    fact: str,
+    *,
+    names: dict[str, tuple[str, str]] | None = None,
+    bot_names: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """把「A说…，B说…，A又回…」这种多人混在一起的事实，拆成一人一条。
+
+    只认**句首**的说话人（「某人说…」），句中顺带提到的名字不算换人；
+    引号里的逗号不切（免得把歌词/签名切碎）。
+    拆不动就返回 [("", 原文)]。
+    """
+    text = str(fact or "").strip()
+    if not text:
+        return []
+    known = set((names or {}).keys()) | set(bot_names or ()) | {"我"}
+    known = {k for k in known if k}
+    present = {n for n in known if n in text}
+    if len(present) < 2:
+        return [("", text)]
+    real_names = sorted((k for k in known if k != "我"), key=len, reverse=True)
+    alts = "|".join(re.escape(x) for x in real_names) or "(?!)"
+    lead_re = re.compile(rf"^\s*({alts})")
+    me_re = re.compile(rf"^\s*我\s*{_SPEAK_VERB}")
+    segs: list[list[str]] = []
+    for part in _split_outside_quotes(text):
+        part = part.strip()
+        if not part:
+            continue
+        spk = ""
+        m = lead_re.search(part)
+        if m:
+            spk = m.group(1)
+        elif me_re.search(part):
+            spk = "我"
+        if spk:
+            if segs and segs[-1][0] == spk:
+                segs[-1][1] += part
+            else:
+                segs.append([spk, part])
+        else:
+            if segs:
+                segs[-1][1] += part
+            else:
+                segs.append(["", part])
+    if len(segs) < 2 or len({s for s, _ in segs if s}) < 2:
+        return [("", text)]
+    # 引号配对没闭合的碎片，宁可整条不拆
+    for _, seg in segs:
+        for left, right in _QUOTE_PAIRS.items():
+            if seg.count(left) != seg.count(right):
+                return [("", text)]
+    return [(s, t) for s, t in segs if t]
+
+
 def infer_fact_speaker(
     fact: str,
     *,
@@ -226,9 +306,9 @@ def infer_fact_speaker(
 ) -> tuple[str, str]:
     """从一条 key_fact 的措辞推出「这话是谁说的」。
 
-    总结器被要求把事实写成「噩壤说…」「鲸宝说他…」这种，所以：
-    - 以「我」或 bot 名字开头 → 铃光自己说的
-    - 以某个已知名字开头 → 那个人说的（取最长匹配，避免「噩」吃掉「噩壤」）
+    总结器被要求把事实写成「某某说…」这种第三人称，所以：
+    - 以「我」或机器人名字开头 → 机器人自己说的
+    - 以某个已知名字开头 → 那个人说的（取最长匹配，避免短名字吃掉长名字）
     - 都推不出 → 用这段对话的第一发言人（default）
     """
     t = str(fact or "").strip()
@@ -439,6 +519,7 @@ def build_atoms(
     topic: str = "",
     fact_who: dict[str, tuple[str, str]] | None = None,
     bot_names: list[str] | None = None,
+    owner_private: bool | None = None,
 ) -> list[Atom]:
     """把 key_facts 变成带完整标签的原子列表。
 
@@ -474,9 +555,12 @@ def build_atoms(
             tier_src = nsrc
 
         privacy = "sensitive" if is_sensitive(fact, mtype, final_nature) else "normal"
-        with_owner = bool(
-            owner_id and f_who_id == owner_id and source == "private"
-        )
+        # 这段是不是「跟主人的私聊」：整段都算，不只是主人开口的那几条。
+        # 否则群里会把她自己说的话带出去（红线要求一条都不外带）。
+        if owner_private is None:
+            with_owner = bool(owner_id and f_who_id == owner_id and source == "private")
+        else:
+            with_owner = bool(owner_private and source == "private")
 
         _affect = classify_affect(final_nature, fact)
         # 情绪库判定：主情绪 + 次要 + 强度 + 是谁的

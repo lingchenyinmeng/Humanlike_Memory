@@ -213,6 +213,16 @@ class Atom:
     metadata: dict[str, Any] = field(default_factory=dict)
     atom_id: int = 0
 
+    # 分级 0~5：模型/主人给过就以它为准（level_by=llm/owner），否则规则推导
+    level: int = 0
+    level_reason: str = ""
+    level_by: str = ""
+    # 新旧冲突：旧条先 archived，再指向取代它的新条，不删
+    superseded_by: int = 0
+    superseded_at: float = 0.0
+    # 注入游标：上次贴进上下文的时间（跨轮去重用）
+    last_injected_at: float = 0.0
+
     def compute_ttl(self) -> float:
         """按类型算存活天数。"""
         base = MTYPE_TTL.get(self.mtype or "", BASE_TTL.get("unknown", 30))

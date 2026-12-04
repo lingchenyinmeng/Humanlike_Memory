@@ -20,6 +20,7 @@ import aiosqlite
 
 from astrbot.api import logger
 
+from . import levels
 from .models import Atom, AtomStatus, Memory
 
 
@@ -42,9 +43,35 @@ def _norm(text: str) -> str:
     return re.sub(r"[\s，。、；：！？,.;:!?\"'（）()\[\]【】]+", "", s)
 
 
-def _similar(a: str, b: str) -> float:
+_NEG_CHARS = ("不", "没", "别", "勿", "未", "无", "甭")
+# 这些词里的「不/别/无」不是否定，先摘掉再判
+_NEG_FALSE_FRIENDS = (
+    "别人", "特别", "区别", "告别", "类别", "级别",
+    "不错", "不少", "不过", "不仅", "不但", "不管", "不但",
+    "无论", "无法", "无比", "无数", "不好意思", "差不多",
+)
+
+
+def negation_signature(text: str) -> frozenset[str]:
+    """抽「否定签名」：这句话里用了哪些否定字（先摘掉假否定词）。"""
+    t = str(text or "")
+    for w in _NEG_FALSE_FRIENDS:
+        if w in t:
+            t = t.replace(w, "")
+    return frozenset(ch for ch in _NEG_CHARS if ch in t)
+
+
+def negation_conflict(a: str, b: str) -> bool:
+    """两句的否定情况对不上 → 意思多半相反，不能当成同一件事。"""
+    return negation_signature(a) != negation_signature(b)
+
+
+def _similar(a: str, b: str, *, guard: bool = True) -> float:
     na, nb = _norm(a), _norm(b)
     if not na or not nb:
+        return 0.0
+    # 「我喜欢猫」和「我不喜欢猫」字面很像，意思相反，先拦掉
+    if guard and negation_conflict(a, b):
         return 0.0
     if na == nb:
         return 1.0
@@ -77,6 +104,20 @@ class MemoryStore:
     @property
     def similar_threshold(self) -> float:
         return float(self.config.get("staging_similarity_threshold", 0.85) or 0.85)
+
+    @property
+    def supersede_enabled(self) -> bool:
+        """新旧说法冲突时，是否保留旧条并标记取代关系。"""
+        return bool(self.config.get("supersede_enabled", True))
+
+    @property
+    def review_enabled(self) -> bool:
+        """普通记忆是否按档位定期复习（并入活化，不发新通道）。"""
+        return bool(self.config.get("review_enabled", True))
+
+    @property
+    def levels_enabled(self) -> bool:
+        return bool(self.config.get("levels_enabled", True))
 
     @property
     def drop_threshold(self) -> float:
@@ -257,6 +298,15 @@ class MemoryStore:
                 "emotion": "TEXT DEFAULT ''",
                 "emotion_conf": "REAL DEFAULT 0",
                 "emotion_meta": "TEXT DEFAULT '{}'",
+                # 分级：0=未定档，1~5；level_by 记谁定的（rule/llm/owner）
+                "level": "INTEGER DEFAULT 0",
+                "level_reason": "TEXT DEFAULT ''",
+                "level_by": "TEXT DEFAULT ''",
+                # 新旧冲突：旧条指向取代它的新条
+                "superseded_by": "INTEGER DEFAULT 0",
+                "superseded_at": "REAL DEFAULT 0",
+                # 注入游标：这条上次被贴进上下文是什么时候
+                "last_injected_at": "REAL DEFAULT 0",
             }
             cur = await db.execute("PRAGMA table_info(atoms)")
             existing = {row[1] for row in await cur.fetchall()}
@@ -299,6 +349,27 @@ class MemoryStore:
                     note TEXT DEFAULT '',
                     enabled INTEGER DEFAULT 1,
                     created_at REAL NOT NULL
+                )
+                """
+            )
+            # 复习并入活化：next_at 到点才允许命中，review 标记这条是复习种子
+            _act_cols = {
+                "next_at": "REAL DEFAULT 0",
+                "review": "INTEGER DEFAULT 0",
+                "review_level": "INTEGER DEFAULT 0",
+            }
+            cur = await db.execute("PRAGMA table_info(activations)")
+            act_existing = {row[1] for row in await cur.fetchall()}
+            for _col, _decl in _act_cols.items():
+                if _col not in act_existing:
+                    await db.execute(f"ALTER TABLE activations ADD COLUMN {_col} {_decl}")
+            # 注入游标：记住上几轮贴过哪几条，别连着贴
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inject_cursor (
+                    session_id TEXT PRIMARY KEY,
+                    last_atom_ids TEXT DEFAULT '[]',
+                    updated_at REAL DEFAULT 0
                 )
                 """
             )
@@ -457,7 +528,8 @@ class MemoryStore:
         conds = " OR ".join("content LIKE ?" for _ in frags)
         try:
             cursor = await db.execute(
-                f"SELECT id, content FROM atoms WHERE status = ? AND ({conds}) LIMIT 80",
+                f"SELECT id, content FROM atoms WHERE status = ? "
+                f"AND COALESCE(superseded_by, 0) = 0 AND ({conds}) LIMIT 80",
                 [AtomStatus.ARCHIVED.value, *[f"%{f}%" for f in frags]],
             )
             rows = await cursor.fetchall()
@@ -467,6 +539,9 @@ class MemoryStore:
 
         best_id, best = 0, 0.0
         for row in rows:
+            # 被推翻的旧说法不能复活（「我喜欢猫」不该被「我不喜欢猫」拉回来）
+            if negation_conflict(atom.content, str(row["content"] or "")):
+                continue
             score = _similar(atom.content, str(row["content"] or ""))
             if score > best:
                 best_id, best = int(row["id"]), score
@@ -502,6 +577,54 @@ class MemoryStore:
         )
         return best_id
 
+    def _resolve_level(self, atom: Atom) -> tuple[int, str]:
+        """定档：外部（模型/主人）给过就以它为准，否则按规则推导。"""
+        if not self.levels_enabled:
+            return 3, "分级未开启"
+        by = str(getattr(atom, "level_by", "") or "")
+        cur = int(getattr(atom, "level", 0) or 0)
+        if cur > 0 and by in ("llm", "owner"):
+            return max(0, min(5, cur)), str(getattr(atom, "level_reason", "") or "外部给定")
+        meta = getattr(atom, "emotion_meta", {}) or {}
+        try:
+            intensity = float(meta.get("intensity") or 0) if isinstance(meta, dict) else 0.0
+        except (TypeError, ValueError):
+            intensity = 0.0
+        return levels.derive(
+            importance=float(atom.importance or 0.5),
+            nature=str(atom.nature or ""),
+            mtype=str(atom.mtype or ""),
+            subtype=str(atom.subtype or ""),
+            emotion=str(getattr(atom, "emotion", "") or ""),
+            emotion_intensity=intensity,
+            content=str(atom.content or ""),
+        )
+
+    async def _seed_review(self, db, atom: Atom) -> None:
+        """给普通记忆排一次「复习」活化（没有 spark 的那类）。"""
+        if not self.review_enabled:
+            return
+        level = int(getattr(atom, "level", 0) or 0)
+        if level <= 0:
+            return
+        cur = await db.execute(
+            "SELECT 1 FROM activations WHERE atom_id = ?", (int(atom.atom_id),)
+        )
+        if await cur.fetchone():
+            return  # 已经有活化（揪心的事），不排复习，别两套调度抢
+        now = time.time()
+        try:
+            spark = float(self.config.get("review_spark", 0.32) or 0.32)
+        except (TypeError, ValueError):
+            spark = 0.32
+        await db.execute(
+            "INSERT OR IGNORE INTO activations "
+            "(atom_id, kind, spark, hit_count, last_hit_at, followup, target, note, "
+            " enabled, created_at, next_at, review, review_level) "
+            "VALUES (?, 'cold', ?, 0, 0, 0, '', '复习', 1, ?, ?, 1, ?)",
+            (int(atom.atom_id), spark, now, levels.next_review_at(level, now), level),
+        )
+
     async def add_atoms(self, atoms: list[Atom], enable_dedup: bool = True) -> list[int]:
         """批量写原子。会做三件事：丢弃低价值、暂存区查重、定 TTL。"""
         if not atoms:
@@ -521,23 +644,33 @@ class MemoryStore:
         ids: list[int] = []
         async with self._connect() as db:
             for atom in kept:
+                supersede_old = 0
                 # 暂存区查重：同一件事换个说法别重复记
                 if enable_dedup and self.staging_enabled:
                     hit = await self._find_similar(db, atom)
                     if hit:
-                        await self._reinforce(db, hit[0], atom.nature_conf or atom.classify_conf)
-                        atom.atom_id = hit[0]
-                        ids.append(hit[0])
-                        logger.info(
-                            f"[human_like_mem] 暂存命中(相似 {hit[1]:.2f})，强化不新建: {atom.content[:30]}"
-                        )
-                        continue
-                    # 暂存区没有 → 看看是不是遗忘库里躺着的旧事
-                    recovered = await self._recover_from_archive(db, atom)
-                    if recovered:
-                        atom.atom_id = recovered
-                        ids.append(recovered)
-                        continue
+                        hid, hscore, hconflict = hit
+                        threshold = self.similar_threshold
+                        mid = float(self.config.get("supersede_mid_threshold", 0.55) or 0.55)
+                        if (not hconflict) and hscore >= threshold:
+                            await self._reinforce(db, hid, atom.nature_conf or atom.classify_conf)
+                            atom.atom_id = hid
+                            ids.append(hid)
+                            logger.info(
+                                f"[human_like_mem] 暂存命中(相似 {hscore:.2f})，强化不新建: {atom.content[:30]}"
+                            )
+                            continue
+                        if hconflict and hscore >= mid and self.supersede_enabled:
+                            # 意思被推翻了（「我喜欢猫」→「我不喜欢猫」）：
+                            # 新条入库，旧条不删，只标记「被谁取代」
+                            supersede_old = hid
+                    if not supersede_old:
+                        # 暂存区没有 → 看看是不是遗忘库里躺着的旧事
+                        recovered = await self._recover_from_archive(db, atom)
+                        if recovered:
+                            atom.atom_id = recovered
+                            ids.append(recovered)
+                            continue
 
                 atom.partition_key = atom.partition_key or await self._resolve_partition(db, atom)
                 if self.staging_enabled and atom.status == AtomStatus.CANDIDATE.value:
@@ -565,6 +698,11 @@ class MemoryStore:
                 atom.create_time = atom.create_time or now
                 atom.last_access = now
 
+                # 分级：模型/主人给过就以它为准，没给就按重要度+类型推导
+                level, level_reason = self._resolve_level(atom)
+                atom.level = level
+                atom.level_reason = level_reason
+
                 cursor = await db.execute(
                     """
                     INSERT INTO atoms (
@@ -576,8 +714,9 @@ class MemoryStore:
                         privacy, evidence, recall_count, valence, arousal,
                         status, importance, create_time, last_access,
                         last_reinforce, reinforce_count, ttl_days, expires_at,
-                        session_id, persona_id, metadata, emotion, emotion_conf, emotion_meta
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        session_id, persona_id, metadata, emotion, emotion_conf, emotion_meta,
+                        level, level_reason, level_by
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         atom.memory_id, atom.content, atom.layer, atom.mtype,
@@ -610,6 +749,8 @@ class MemoryStore:
                             getattr(atom, "emotion_meta", {}) or {},
                             ensure_ascii=False,
                         ),
+                        int(level), str(level_reason or ""),
+                        str(getattr(atom, "level_by", "") or "rule"),
                     ),
                 )
                 aid = int(cursor.lastrowid)
@@ -619,19 +760,39 @@ class MemoryStore:
                     "INSERT INTO atoms_fts(atom_id, content) VALUES (?, ?)",
                     (aid, atom.content),
                 )
+                if supersede_old:
+                    # 旧说法留档：归档 + 指向新条，不删
+                    await db.execute(
+                        "UPDATE atoms SET status = ?, superseded_by = ?, superseded_at = ? "
+                        "WHERE id = ?",
+                        (AtomStatus.ARCHIVED.value, aid, now, int(supersede_old)),
+                    )
+                    logger.info(
+                        f"[human_like_mem] 新旧冲突，旧记忆 #{supersede_old} 被 #{aid} 取代（保留留档）"
+                    )
+                # 复习：没有 spark 的普通记忆，按档位排下一次回访
+                if self.review_enabled and atom.status == AtomStatus.ACTIVE.value:
+                    try:
+                        await self._seed_review(db, atom)
+                    except Exception as e:
+                        logger.debug(f"[human_like_mem] 排复习失败: {e!r}")
             await db.commit()
         return ids
 
-    async def _find_similar(self, db, atom: Atom) -> tuple[int, float] | None:
-        """找相似的已有原子。
+    async def _find_similar(self, db, atom: Atom) -> tuple[int, float, bool] | None:
+        """找相似的已有原子，返回 (id, 原始相似度, 是否否定冲突)。
 
         以前只在**暂存区**里找，结果「重复转正」这条路从没跑起来过——
         因为写入时常常直接转正了，它就不在暂存区了，下一句类似的话找不到它。
         现在 candidate 和 active 都找（只查最近 90 天，避免全库扫）。
+
+        注意返回的是**原始相似度**（不看否定）：调用方要区分
+        「同一件事」和「同一件事但反过来了」。
         """
         cursor = await db.execute(
             "SELECT id, content FROM atoms "
             "WHERE status IN (?, ?) AND session_id = ? AND create_time > ? "
+            "AND COALESCE(superseded_by, 0) = 0 "
             "ORDER BY create_time DESC LIMIT 60",
             (
                 AtomStatus.CANDIDATE.value,
@@ -642,12 +803,15 @@ class MemoryStore:
         )
         rows = await cursor.fetchall()
         best_id, best = 0, 0.0
+        best_row = None
         for row in rows:
-            score = _similar(atom.content, row["content"])
+            score = _similar(atom.content, row["content"], guard=False)
             if score > best:
                 best_id, best = int(row["id"]), score
-        if best_id and best >= self.similar_threshold:
-            return best_id, best
+                best_row = row
+        if best_id and best >= 0.45:
+            conflict = negation_conflict(atom.content, str(best_row["content"] or ""))
+            return best_id, best, conflict
         return None
 
     async def promote_candidates(self, limit: int = 300) -> int:
@@ -1304,6 +1468,84 @@ class MemoryStore:
             row = await cursor.fetchone()
         return self._row_to_atom(row) if row else None
 
+    async def load_inject_cursor(self, session_id: str) -> list[int]:
+        """上次贴过的原子 id 列表（跨轮去重用）。"""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT last_atom_ids FROM inject_cursor WHERE session_id = ?",
+                (str(session_id or ""),),
+            )
+            row = await cur.fetchone()
+        if not row:
+            return []
+        try:
+            raw = json.loads(row[0] or "[]")
+        except Exception:
+            return []
+        out: list[int] = []
+        for x in raw if isinstance(raw, list) else []:
+            try:
+                out.append(int(x))
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    async def save_inject_cursor(
+        self, session_id: str, atom_ids: list[int], keep: int = 20
+    ) -> None:
+        ids = [int(x) for x in (atom_ids or [])][-max(1, int(keep or 20)):]
+        async with self._connect() as db:
+            await db.execute(
+                "INSERT INTO inject_cursor(session_id, last_atom_ids, updated_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET "
+                "last_atom_ids = excluded.last_atom_ids, updated_at = excluded.updated_at",
+                (str(session_id or ""), json.dumps(ids), time.time()),
+            )
+            await db.commit()
+
+    async def mark_injected(self, atom_ids: list[int], at: float | None = None) -> None:
+        """标记这些原子刚被贴进过上下文。"""
+        ids = [int(x) for x in (atom_ids or []) if x]
+        if not ids:
+            return
+        now = time.time() if at is None else float(at)
+        async with self._connect() as db:
+            await db.executemany(
+                "UPDATE atoms SET last_injected_at = ? WHERE id = ?",
+                [(now, i) for i in ids],
+            )
+            await db.commit()
+
+    async def recent_injected_ids(
+        self, session_id: str, cooldown_hours: float, now: float | None = None
+    ) -> set[int]:
+        """冷却期内刚贴过的原子 id。"""
+        now = time.time() if now is None else float(now)
+        cutoff = now - max(0.0, float(cooldown_hours or 0)) * 3600.0
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT id FROM atoms WHERE last_injected_at > ? AND session_id = ?",
+                (cutoff, str(session_id or "")),
+            )
+            rows = await cur.fetchall()
+        return {int(r[0]) for r in rows}
+
+    async def set_level(
+        self, atom_id: int, level: int, *, by: str = "owner", reason: str = ""
+    ) -> bool:
+        """人工/模型定档：写 level 与 level_by，之后不再被规则覆盖。"""
+        try:
+            lv = max(0, min(5, int(level)))
+        except (TypeError, ValueError):
+            return False
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE atoms SET level = ?, level_by = ?, level_reason = ? WHERE id = ?",
+                (lv, str(by or "owner"), str(reason or ""), int(atom_id)),
+            )
+            await db.commit()
+            return bool(cur.rowcount)
+
     async def touch(self, atom_id: int, *, refresh_ratio: float = 1.0) -> None:
         """被检索命中一次：更新访问时间、记一次回忆、然后**重置**存活时间。
 
@@ -1462,9 +1704,55 @@ class MemoryStore:
             session_id=str(g("session_id") or ""),
             persona_id=str(g("persona_id") or ""),
             metadata=meta if isinstance(meta, dict) else {},
+            level=int(g("level") or 0),
+            level_reason=str(g("level_reason") or ""),
+            level_by=str(g("level_by") or ""),
+            superseded_by=int(g("superseded_by") or 0),
+            superseded_at=float(g("superseded_at") or 0),
+            last_injected_at=float(g("last_injected_at") or 0),
         )
 
     # ---------- 活化因子（记忆自己冒出来） ----------
+
+    async def upgrade_review_activation(
+        self,
+        atom_id: int,
+        *,
+        kind: str,
+        spark: float,
+        followup: int = 0,
+        target: str = "",
+        note: str = "",
+    ) -> None:
+        """给一条原子挂火花；若它原本只是「复习」种子，就地升级成火花。"""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT note FROM activations WHERE atom_id = ?", (int(atom_id),)
+            )
+            row = await cur.fetchone()
+            if row is None:
+                await db.execute(
+                    "INSERT OR IGNORE INTO activations "
+                    "(atom_id, kind, spark, hit_count, last_hit_at, followup, target, note, "
+                    " enabled, created_at, next_at, review, review_level) "
+                    "VALUES (?, ?, ?, 0, 0, ?, ?, ?, 1, ?, 0, 0, 0)",
+                    (
+                        int(atom_id), str(kind or "hot"), float(spark or 0),
+                        int(followup or 0), str(target or ""), str(note or ""),
+                        time.time(),
+                    ),
+                )
+            elif str(row[0] or "") == "复习":
+                await db.execute(
+                    "UPDATE activations SET kind = ?, spark = ?, followup = ?, "
+                    "target = ?, note = ?, next_at = 0, review = 0, review_level = 0 "
+                    "WHERE atom_id = ?",
+                    (
+                        str(kind or "hot"), float(spark or 0), int(followup or 0),
+                        str(target or ""), str(note or ""), int(atom_id),
+                    ),
+                )
+            await db.commit()
 
     async def seed_activation(
         self,
@@ -1475,13 +1763,17 @@ class MemoryStore:
         followup: int = 0,
         target: str = "",
         note: str = "",
+        next_at: float = 0.0,
+        review: int = 0,
+        review_level: int = 0,
     ) -> None:
         """给一条原子挂活化种子（已存在就跳过）。"""
         async with self._connect() as db:
             await db.execute(
                 "INSERT OR IGNORE INTO activations "
-                "(atom_id, kind, spark, hit_count, last_hit_at, followup, target, note, enabled, created_at) "
-                "VALUES (?, ?, ?, 0, 0, ?, ?, ?, 1, ?)",
+                "(atom_id, kind, spark, hit_count, last_hit_at, followup, target, note, "
+                " enabled, created_at, next_at, review, review_level) "
+                "VALUES (?, ?, ?, 0, 0, ?, ?, ?, 1, ?, ?, ?, ?)",
                 (
                     int(atom_id),
                     str(kind or "hot"),
@@ -1490,6 +1782,9 @@ class MemoryStore:
                     str(target or ""),
                     str(note or ""),
                     time.time(),
+                    float(next_at or 0),
+                    int(review or 0),
+                    int(review_level or 0),
                 ),
             )
             await db.commit()
@@ -1501,6 +1796,18 @@ class MemoryStore:
             )
             row = await cur.fetchone()
         return dict(row) if row else None
+
+    async def count_atoms(self) -> int:
+        """有效记忆总数（active/candidate/dormant），用来告诉她「脑子里一共多少条」。"""
+        async with self._connect() as db:
+            cur = await db.execute(
+                "SELECT COUNT(*) FROM atoms WHERE status IN ('active','candidate','dormant')"
+            )
+            row = await cur.fetchone()
+        try:
+            return int((row or [0])[0] or 0)
+        except (TypeError, IndexError, ValueError):
+            return 0
 
     async def list_activations(self, *, kind: str = "", limit: int = 200) -> list[dict]:
         async with self._connect() as db:
@@ -1521,14 +1828,22 @@ class MemoryStore:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
-    async def record_hit(self, atom_id: int, *, decay: float = 0.7) -> None:
-        """记一次命中：命中次数 +1、时间刷新、spark 衰减。"""
+    async def record_hit(self, atom_id: int, *, decay: float = 0.7, next_at: float = 0.0) -> None:
+        """记一次命中：命中次数 +1、时间刷新、spark 衰减；next_at>0 时顺带排下次复习。"""
         async with self._connect() as db:
-            await db.execute(
-                "UPDATE activations SET hit_count = hit_count + 1, "
-                "last_hit_at = ?, spark = MAX(0.02, spark * ?) WHERE atom_id = ?",
-                (time.time(), float(decay), int(atom_id)),
-            )
+            if next_at:
+                await db.execute(
+                    "UPDATE activations SET hit_count = hit_count + 1, "
+                    "last_hit_at = ?, spark = MAX(0.02, spark * ?), next_at = ? "
+                    "WHERE atom_id = ?",
+                    (time.time(), float(decay), float(next_at), int(atom_id)),
+                )
+            else:
+                await db.execute(
+                    "UPDATE activations SET hit_count = hit_count + 1, "
+                    "last_hit_at = ?, spark = MAX(0.02, spark * ?) WHERE atom_id = ?",
+                    (time.time(), float(decay), int(atom_id)),
+                )
             await db.commit()
 
     async def set_activation_enabled(self, atom_id: int, enabled: bool) -> None:
