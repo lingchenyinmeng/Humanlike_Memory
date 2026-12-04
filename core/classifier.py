@@ -626,7 +626,50 @@ def build_atoms(
     return atoms
 
 
+
+def normalize_digest(item: dict) -> dict:
+    """把模型给的「这条记忆讲了什么」整理成固定结构。
+
+    字段：
+      subject      事情主体（谁做了什么，一句话）
+      who_main     主要人物
+      when         原文里的时间（照抄，没有就空）
+      participants 参与人（去重、最多 5 个）
+      relations    人物之间的关系 [{"a","b","rel"}]
+    """
+    if not isinstance(item, dict):
+        return {}
+    subject = str(item.get("subject") or "").strip()[:60]
+    who_main = str(item.get("who_main") or "").strip()[:20]
+    when = str(item.get("when") or "").strip()[:20]
+    parts = []
+    for x in item.get("participants") or []:
+        n = str(x or "").strip()[:20]
+        if n and n not in parts:
+            parts.append(n)
+        if len(parts) >= 5:
+            break
+    relations = []
+    for rel in item.get("relations") or []:
+        if not isinstance(rel, dict):
+            continue
+        a = str(rel.get("a") or "").strip()[:20]
+        b = str(rel.get("b") or "").strip()[:20]
+        r = str(rel.get("rel") or "").strip()[:12]
+        if a and b and r:
+            relations.append({"a": a, "b": b, "rel": r})
+        if len(relations) >= 4:
+            break
+    out = {
+        "subject": subject,
+        "who_main": who_main,
+        "when": when,
+        "participants": parts,
+        "relations": relations,
+    }
+    return out if any(out.values()) else {}
 __all__ = [
     "classify_type", "classify_subtype", "classify_layer",
     "is_sensitive", "extract_context", "build_atoms", "infer_fact_speaker",
+    "normalize_digest",
 ]

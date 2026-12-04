@@ -36,7 +36,12 @@ from .core import params as params_mod
 
 params_specs = params_mod.SPECS
 from .core import classifier as classifier_mod
-from .core.classifier import build_atoms, extract_context, infer_fact_speaker
+from .core.classifier import (
+    build_atoms,
+    extract_context,
+    infer_fact_speaker,
+    normalize_digest,
+)
 from .core.emotion import classify_emotion, has_emotion_evidence
 from .core.nature import resolve_full
 from .core.conversation import ConversationStore
@@ -783,8 +788,17 @@ class LingguangMemory(Star):
             "intensity 强度 0-1。\n"
             "level 这条有多重要，0~5：0 不可忘 / 1 随口一句 / 2 细节 / 3 平常事实 / "
             "4 在意的事 / 5 关键。拿不准就按 3。\n"
+            "另外，每条再**归纳**一下（不是抄原文，能省字就省字）：\n"
+            "- subject：事情的主体，一句话说清谁做了什么/发生了什么（≤20 字）\n"
+            "- who_main：主要人物（人名；没有具体人就填 me/owner/other）\n"
+            "- when：原文里出现的时间，照抄（如 \"12-03 14:40\"、\"昨天\"、\"2026-11-25\"）；没有就空字符串\n"
+            "- participants：参与的人名（最多 5 个，只写原文出现过的名字）\n"
+            "- relations：这次体现出的人物关系，数组 [{\"a\":\"甲\",\"b\":\"乙\",\"rel\":\"关系\"}]，"
+            "关系取：家人/情侣/朋友/同事/上下级/同学/陌生人/主仆；看不出就 []\n"
             '输出：[{"id":123,"nature":"tease","emotion":"hurt","ev":"委屈死了",'
-            '"emotion_who":"me","intensity":0.4,"level":2}]\n\n'
+            '"emotion_who":"me","intensity":0.4,"level":2,'
+            '"subject":"他约我周末去唱歌","who_main":"他","when":"12-03",'
+            '"participants":["他","我"],"relations":[{"a":"他","b":"我","rel":"朋友"}]}]\n\n'
             f"记忆：\n{lines}"
         )
         try:
@@ -856,6 +870,13 @@ class LingguangMemory(Star):
                         )
                 except (TypeError, ValueError):
                     pass
+                # 归纳：谁、什么时候、什么事、人物关系
+                try:
+                    digest = normalize_digest(item)
+                    if digest:
+                        await self.store.merge_nature_meta(aid, {"digest": digest})
+                except Exception as e:
+                    logger.debug(f"[human_like_mem] 存归纳失败: {e!r}")
                 await self.store.finish_classify(qid, True, f"{nature}/{emotion}")
                 done += 1
             except Exception as e:

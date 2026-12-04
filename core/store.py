@@ -1390,6 +1390,32 @@ class MemoryStore:
             )
             return [dict(r) for r in await cur.fetchall()]
 
+    async def merge_nature_meta(self, atom_id: int, patch: dict) -> bool:
+        """往 nature_meta 里合并一小块（比如定性时归纳的 digest）。"""
+        if not patch:
+            return False
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT nature_meta FROM atoms WHERE id = ?", (int(atom_id),)
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return False
+            try:
+                meta = json.loads(row["nature_meta"] or "{}")
+            except Exception:
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            meta.update(patch)
+            await db.execute(
+                "UPDATE atoms SET nature_meta = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), int(atom_id)),
+            )
+            await db.commit()
+        return True
+
     async def set_emotion(
         self, atom_id: int, emotion: str, conf: float, meta: dict | None = None
     ) -> bool:

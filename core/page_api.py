@@ -466,6 +466,9 @@ class PageApi:
         data = _atom_row(atom)
         data["context"] = atom.context if isinstance(atom.context, list) else []
         data["metadata"] = atom.metadata if isinstance(atom.metadata, dict) else {}
+        # 定性时归纳的：谁、什么时候、什么事、人物关系
+        if isinstance(atom.nature_meta, dict):
+            data["digest"] = atom.nature_meta.get("digest") or {}
         # 「这条记忆为什么存在」：来源会话 + 那次总结的摘要
         try:
             async with store._connect() as db:
