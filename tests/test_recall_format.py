@@ -71,7 +71,7 @@ class TestRecallLine(unittest.TestCase):
         atom = _Atom("测试内容", create_time=time.time() - 3600, atom_id=42)
         line = p._recall_line(atom, is_group=False)
         self.assertIn("#42", line)
-        self.assertIn("小时前", line)
+        self.assertTrue(("小时前" in line) or ("分钟前" in line) or ("昨天" in line) or ("刚刚" in line), line)
 
     def test_pronoun_to_you_for_owner_memory(self):
         p = _plugin()

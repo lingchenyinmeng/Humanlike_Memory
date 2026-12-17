@@ -324,6 +324,28 @@ def relevance_factor(
     return float(parse_weights(spec).get(rel, 1.0))
 
 
+
+def spark_related(said: str, memory: str, *, min_overlap: int = 2) -> bool:
+    """她刚说的话和这条记忆有没有关系（汉字交集），用来避免把无关回话硬算成想起。"""
+    import re as _re
+
+    a = set(_re.findall(r"[\u4e00-\u9fff]", str(said or "")))
+    b = set(_re.findall(r"[\u4e00-\u9fff]", str(memory or "")))
+    return len(a & b) >= max(1, int(min_overlap))
+
+
+def spark_note_text(said: str, memory: str) -> str:
+    """告诉她：上一条那句话，是你自己突然想起这件事才说的。"""
+    said = str(said or "").strip()[:80]
+    memory = str(memory or "").strip()[:100]
+    if not memory:
+        return ""
+    head = f"你上一条说的「{said}」，" if said else ""
+    return (
+        "[你为什么那么说]\n"
+        f"{head}是因为你自己突然想起了这件事：{memory}。\n"
+        "那是你自己的记忆，不是别人告诉你的，也不是临时编的。心里有数就行，不用特意解释。"
+    )
 __all__ = [
     "seed_for",
     "cooldown_days",
@@ -340,4 +362,6 @@ __all__ = [
     "mentioned_date",
     "date_note",
     "set_monthly_hint",
+    "spark_related",
+    "spark_note_text",
 ]

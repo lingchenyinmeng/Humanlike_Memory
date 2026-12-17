@@ -373,6 +373,20 @@ class MemoryStore:
                 )
                 """
             )
+            # 活化轨迹：这次「突然想起」有没有真的说出口（让她事后知道是自己想起的）
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS spark_log (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT DEFAULT '',
+                    atom_id    INTEGER DEFAULT 0,
+                    memory     TEXT DEFAULT '',
+                    said       TEXT DEFAULT '',
+                    created_at REAL DEFAULT 0,
+                    noted      INTEGER DEFAULT 0
+                )
+                """
+            )
             # 知识库：学科知识 / 某人的习惯性格 / 常识 / 技能
             # 跟事件记忆分开：事件是「发生过什么」，知识是「我知道什么」
             await db.execute(
@@ -1390,6 +1404,39 @@ class MemoryStore:
             )
             return [dict(r) for r in await cur.fetchall()]
 
+    async def set_affect(self, atom_id: int, valence: float, arousal: float) -> bool:
+        """写情绪二维数值（类别为准，数值跟着类别走）。"""
+        try:
+            v = max(-1.0, min(1.0, float(valence)))
+            a = max(0.0, min(1.0, float(arousal)))
+        except (TypeError, ValueError):
+            return False
+        async with self._connect() as db:
+            cur = await db.execute(
+                "UPDATE atoms SET valence = ?, arousal = ? WHERE id = ?",
+                (v, a, int(atom_id)),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+    async def append_person_note(
+        self, person_key: str, text: str, *, source: str = ""
+    ) -> bool:
+        """把一条「关于某人的知识」并进人物卡备注（去重）。"""
+        key = str(person_key or "").strip()
+        note = str(text or "").strip()
+        if not key or not note:
+            return False
+        card = await self.get_person_card(key)
+        if card is None:
+            await self.upsert_person_card(key, notes=note[:500], source=source)
+            return True
+        old = str(card.get("notes") or "")
+        if note[:60] in old:
+            return False
+        merged = (old + "\n" + note).strip() if old else note
+        await self.upsert_person_card(key, notes=merged[:800], source=source)
+        return True
+
     async def merge_nature_meta(self, atom_id: int, patch: dict) -> bool:
         """往 nature_meta 里合并一小块（比如定性时归纳的 digest）。"""
         if not patch:
@@ -2362,18 +2409,94 @@ class MemoryStore:
         except (TypeError, IndexError, ValueError):
             return 0
 
+    async def log_spark(self, session_id: str, atom_id: int, memory: str) -> int:
+        """记一次「突然想起」（还没说话）。"""
+        now = time.time()
+        try:
+            async with self._connect() as db:
+                cur = await db.execute(
+                    "INSERT INTO spark_log(session_id, atom_id, memory, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        str(session_id or "")[:200],
+                        int(atom_id or 0),
+                        str(memory or "")[:300],
+                        now,
+                    ),
+                )
+                await db.execute(
+                    "DELETE FROM spark_log WHERE created_at < ?", (now - 2 * 86400,)
+                )
+                await db.commit()
+                return int(cur.lastrowid or 0)
+        except Exception:
+            return 0
+
+    async def attach_spark_said(self, session_id: str, said: str) -> None:
+        """她刚回了话：把这句话挂到这次刚注入过的活化上。"""
+        sid = str(session_id or "")
+        text = str(said or "").strip()
+        if not sid or not text:
+            return
+        now = time.time()
+        try:
+            async with self._connect() as db:
+                await db.execute(
+                    "UPDATE spark_log SET said = ? WHERE id = ("
+                    "SELECT id FROM spark_log WHERE session_id = ? AND said = '' "
+                    "AND created_at > ? ORDER BY id DESC LIMIT 1)",
+                    (text[:300], sid, now - 600),
+                )
+                await db.commit()
+        except Exception:
+            pass
+
+    async def latest_spark_note(self, session_id: str) -> dict | None:
+        """取一条「说过但还没告诉她」的活化记录（1 小时内的）。"""
+        sid = str(session_id or "")
+        if not sid:
+            return None
+        try:
+            async with self._connect() as db:
+                db.row_factory = aiosqlite.Row
+                cur = await db.execute(
+                    "SELECT * FROM spark_log WHERE session_id = ? AND said != '' "
+                    "AND noted = 0 AND created_at > ? ORDER BY id DESC LIMIT 1",
+                    (sid, time.time() - 3600),
+                )
+                row = await cur.fetchone()
+                return dict(row) if row else None
+        except Exception:
+            return None
+
+    async def mark_spark_noted(self, spark_id: int) -> None:
+        try:
+            async with self._connect() as db:
+                await db.execute(
+                    "UPDATE spark_log SET noted = 1 WHERE id = ?", (int(spark_id),)
+                )
+                await db.commit()
+        except Exception:
+            pass
+
+    _ACT_SELECT = (
+        "a.*, t.content, t.importance, t.metadata, t.layer, t.level, "
+        "t.emotion, t.valence, t.arousal, t.with_owner, t.evidence, "
+        "t.nature, t.who_id, t.person_ids, t.said_at, t.create_time"
+    )
+
     async def list_activations(self, *, kind: str = "", limit: int = 200) -> list[dict]:
         async with self._connect() as db:
             if kind:
                 cur = await db.execute(
-                    "SELECT a.*, t.content, t.importance, t.metadata, t.layer FROM activations a "
+                    f"SELECT {self._ACT_SELECT} FROM activations a "
                     "JOIN atoms t ON t.id = a.atom_id "
                     "WHERE a.enabled=1 AND a.kind=? ORDER BY a.spark DESC LIMIT ?",
                     (str(kind), int(limit)),
                 )
             else:
                 cur = await db.execute(
-                    "SELECT a.*, t.content, t.importance, t.metadata, t.layer FROM activations a "
+                    f"SELECT {self._ACT_SELECT} FROM activations a "
                     "JOIN atoms t ON t.id = a.atom_id "
                     "WHERE a.enabled=1 ORDER BY a.spark DESC LIMIT ?",
                     (int(limit),),

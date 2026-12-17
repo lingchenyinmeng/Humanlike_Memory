@@ -42,11 +42,12 @@ from .core.classifier import (
     infer_fact_speaker,
     normalize_digest,
 )
-from .core.emotion import classify_emotion, has_emotion_evidence
+from .core.emotion import EMOTION_BY_CODE, classify_emotion, has_emotion_evidence
 from .core.nature import resolve_full
 from .core.conversation import ConversationStore
 from .core import injector as injector_mod
 from .core import levels
+from .core import cold as cold_mod
 from .core.injector import Injector, human_age
 from .core.cues import CueStore
 from .core.models import Atom, AtomStatus, Memory
@@ -861,6 +862,17 @@ class LingguangMemory(Star):
                             "by": "llm-guard" if guarded else "llm",
                         },
                     )
+                    # 情绪以类别为准，valence/arousal 跟着类别走（主从关系）
+                    try:
+                        meta = EMOTION_BY_CODE.get(emotion) or {}
+                        if meta:
+                            await self.store.set_affect(
+                                aid,
+                                float(meta.get("valence") or 0.0),
+                                float(meta.get("arousal") or 0.3),
+                            )
+                    except Exception as e:
+                        logger.debug(f"[human_like_mem] 同步情绪数值失败: {e!r}")
                 # 模型也参与定档（level_by=llm，之后规则不再覆盖）
                 try:
                     lv = item.get("level")
@@ -953,6 +965,7 @@ class LingguangMemory(Star):
         except Exception as e:
             logger.debug(f"[human_like_mem] 取热活化失败: {e!r}")
             return ""
+        sid = str(getattr(event, "unified_msg_origin", "") or "")
         for r in rows:
             if self._review_not_due(r):
                 continue
@@ -998,6 +1011,14 @@ class LingguangMemory(Star):
                 )
             except Exception:
                 dnote = ""
+            async def _note() -> None:
+                try:
+                    await self.store.log_spark(
+                        sid, int(r["atom_id"]), str(r.get("content") or "")
+                    )
+                except Exception:
+                    pass
+
             # 先让她自己过一遍脑子：该不该提、怎么提
             raw_block = (
                 "[你此刻突然想起]\n"
@@ -1012,6 +1033,7 @@ class LingguangMemory(Star):
                 min_p = float(self.conf.get("hot_think_min_p", 0.5) or 0)
                 if p < min_p or now_ts - last_think < cd:
                     # 概率不高 / 刚想过一次 → 别为了一条记忆再调一次模型
+                    await _note()
                     return raw_block
                 self._last_think_ts = now_ts
                 thought = await self._think_before_say(
@@ -1019,15 +1041,18 @@ class LingguangMemory(Star):
                     event=event,
                 )
                 if thought is None:  # 思考失败 → 退回原样注入
+                    await _note()
                     return raw_block
                 if not thought:  # 想过了，决定不说
                     logger.debug(f"[human_like_mem] 想起了但决定不说: {content[:30]}")
                     return ""
+                await _note()
                 return (
                     "[你心里刚浮起一念]\n"
                     f"{thought}\n"
                     "（顺着眼前的话自然带出来，一句就够；别说这是你刚想起的。）"
                 )
+            await _note()
             return raw_block
         return ""
 
@@ -1119,32 +1144,56 @@ class LingguangMemory(Star):
         if self._proactive_count >= int(self.conf.get("cold_daily_cap", 3) or 3):
             return
         try:
-            rows = await self.store.list_activations(kind="cold", limit=60)
+            rows = await self.store.list_activations(
+                kind="cold", limit=int(self.conf.get("cold_candidates", 200) or 200)
+            )
         except Exception as e:
             logger.debug(f"[human_like_mem] 取冷活化失败: {e!r}")
             return
+        w_spec = str(self.conf.get("cold_worth_weights") or "") or cold_mod.DEFAULT_WEIGHTS
+        conflict_pen = float(self.conf.get("cold_conflict_penalty", 0.4) or 0.4)
+        scored = []
         for r in rows:
             if self._review_not_due(r):
                 continue
             imp = float(r.get("importance") or 0.5)
             cd = activation.cooldown_days(imp, cd_min=cfg["cd_min"], cd_max=cfg["cd_max"])
+            hit_p = activation.hit_probability(
+                float(r.get("spark") or 0.0),
+                hit_count=int(r.get("hit_count") or 0),
+                last_hit_at=float(r.get("last_hit_at") or 0.0),
+                cd_days=cd,
+            )
+            if hit_p <= 0:
+                continue
+            info = cold_mod.worth(
+                r,
+                owner_id=str(self.owner_id or ""),
+                weights=w_spec,
+                conflict_penalty=conflict_pen,
+            )
+            factor = cold_mod.cold_factor(info["worth"], k=cfg["k_cold"])
             p = (
-                activation.hit_probability(
-                    float(r.get("spark") or 0.0),
-                    hit_count=int(r.get("hit_count") or 0),
-                    last_hit_at=float(r.get("last_hit_at") or 0.0),
-                    cd_days=cd,
-                )
+                hit_p
                 * cfg["prob"]
                 * cfg["cold_base"]
-                * activation.importance_factor(imp, k=cfg["k_cold"])
+                * factor
                 * activation.proximity_factor(
                     str(r.get("note") or ""), str(r.get("content") or "")
                 )
             )
             p = min(1.0, p)
-            if p <= 0 or random.random() >= p:
+            if p > 0:
+                scored.append((p, info, r))
+        scored.sort(key=lambda x: (x[0], x[1]["worth"]), reverse=True)
+        top = int(self.conf.get("cold_roll_top", 60) or 60)
+        for p, info, r in scored[:top]:
+            if random.random() >= p:
                 continue
+            logger.info(
+                "[human_like_mem] 冷活化想起："
+                f"{cold_mod.describe(info, str(r.get('content') or ''))}"
+            )
             await self._proactive_think(r)
             return
 
@@ -1884,6 +1933,20 @@ class LingguangMemory(Star):
     # ---------- 底色：对话后判断感受变了吗 ----------
 
     @filter.on_llm_response()
+    async def _attach_spark_said(self, event: AstrMessageEvent, response) -> None:
+        """她刚回了话：如果这一轮注入过「突然想起」，把这句话挂上去。"""
+        try:
+            if self.store is None:
+                return
+            said = str(getattr(response, "completion_text", "") or "").strip()
+            if not said:
+                return
+            sid = str(getattr(event, "unified_msg_origin", "") or "")
+            await self.store.attach_spark_said(sid, said)
+        except Exception as e:
+            logger.debug(f"[human_like_mem] 记活化回话失败: {e!r}")
+
+    @filter.on_llm_response()
     async def _tone_after_reply(self, event: AstrMessageEvent, response) -> None:
         """每轮回复后，后台判断这轮有没有改变她对说话人的感受。
 
@@ -2287,6 +2350,21 @@ class LingguangMemory(Star):
             + "\n（不知道就说不知道；有印象但没把握就说大概；别编。)"
         )
 
+    def _add_block(self, text: str, block: str, *, prepend: bool = False) -> str:
+        """按总预算拼注入块：预算不够时，低优先级的整块丢掉。"""
+        if not block:
+            return text
+        try:
+            total = int(self.conf.get("inject_total_chars", 2200) or 0)
+        except (TypeError, ValueError):
+            total = 0
+        if total > 0 and len(text) + len(block) + 1 > total:
+            logger.debug(f"[human_like_mem] 注入预算满了，跳过一块（{len(block)} 字）")
+            return text
+        if prepend:
+            return (block + "\n" + text) if text else block
+        return (text + "\n" + block) if text else block
+
     async def _inject(self, event: AstrMessageEvent, req: ProviderRequest):
         if self.store is None or self.injector is None:
             return
@@ -2369,6 +2447,19 @@ class LingguangMemory(Star):
                 tones=tones,
                 total_atoms=await self._total_atoms_cached(),
             )
+            # 活化自省：上一条如果是「突然想起」引出来的，让她知道那是自己的记忆
+            try:
+                note = await self.store.latest_spark_note(session_key)
+                if note:
+                    said = str(note.get("said") or "")
+                    mem = str(note.get("memory") or "")
+                    if activation.spark_related(said, mem):
+                        nblock = activation.spark_note_text(said, mem)
+                        if nblock:
+                            text = self._add_block(text, nblock)
+                    await self.store.mark_spark_noted(int(note.get("id") or 0))
+            except Exception as e:
+                logger.debug(f"[human_like_mem] 活化自省注入失败: {e!r}")
             # 统一的「我」：跟人格/学习插件用同一份自我模型
             if bool(self.conf.get("self_inject_enabled", True)):
                 try:
@@ -2377,7 +2468,7 @@ class LingguangMemory(Star):
                     me = await self_mod.read_self(self.data_dir)
                     head = self_mod.header(me, suffix="下面是我记得的事：")
                     if head:
-                        text = (head + "\n" + text) if text else head
+                        text = self._add_block(text, head, prepend=True)
                 except Exception as e:
                     logger.debug(f"[human_like_mem] 自我模型注入失败: {e!r}")
             # 记下这一轮真贴了哪几条：下一轮别再贴同样的
@@ -2404,42 +2495,60 @@ class LingguangMemory(Star):
                 logger.debug(f"[human_like_mem] 补关系失败: {e!r}")
                 rel_text = ""
             if rel_text:
-                text = (text + "\n" + rel_text) if text else rel_text
+                text = self._add_block(text, rel_text)
             # 黑话：这个群自己造的词
             try:
                 gid = self._group_id_from(str(event.unified_msg_origin or ""))
                 slang = self._load_slang(gid)
                 if slang:
-                    text = (text + "\n" if text else "") + (
+                    slang_block = (
                         "[这个群自己的叫法]"
                         + "、".join(slang[:10])
                         + "\n（知道就行，别硬套；不懂的时候别装懂）"
                     )
+                    text = self._add_block(text, slang_block)
             except Exception as e:
                 logger.debug(f"[human_like_mem] 黑话注入失败: {e!r}")
             # 短期线索：刚才没说完的话
             try:
                 cue_text = await self._cue_block(str(event.unified_msg_origin or ""))
                 if cue_text:
-                    text = (text + "\n" + cue_text) if text else cue_text
+                    text = self._add_block(text, cue_text)
             except Exception as e:
                 logger.debug(f"[human_like_mem] 线索注入失败: {e!r}")
             # 活化因子：聊天中突然想起一件事
             try:
                 spark_text = await self._hot_spark(event)
                 if spark_text:
-                    text = (text + "\n" + spark_text) if text else spark_text
+                    text = self._add_block(text, spark_text)
             except Exception as e:
                 logger.debug(f"[human_like_mem] 热活化失败: {e!r}")
             # 知识库：学科常识 / 某个人的习惯性格（跟事件记忆分开）
             try:
                 if bool(self.conf.get("knowledge_enabled", True)):
                     krows = await self.store.search_knowledge(
-                        query, limit=int(self.conf.get("knowledge_inject_count", 2) or 2)
+                        query, limit=int(self.conf.get("knowledge_inject_count", 2) or 2) + 2
                     )
+                    # 人物型知识统一并进人物卡：注入只走人物卡，避免两处口径打架
+                    person_rows = [
+                        r for r in krows if str(r.get("category") or "") == "person"
+                    ]
+                    krows = [
+                        r for r in krows if str(r.get("category") or "") != "person"
+                    ]
+                    for pr in person_rows:
+                        try:
+                            await self.store.append_person_note(
+                                str(pr.get("subject") or ""),
+                                str(pr.get("content") or ""),
+                                source="knowledge",
+                            )
+                        except Exception as e:
+                            logger.debug(f"[human_like_mem] 知识并人物卡失败: {e!r}")
+                    krows = krows[: int(self.conf.get("knowledge_inject_count", 2) or 2)]
                     kblock = self._format_knowledge(krows)
                     if kblock:
-                        text = (text + "\n" + kblock) if text else kblock
+                        text = self._add_block(text, kblock)
                         kids = [int(r["id"]) for r in krows if r.get("id")]
                         await self.store.touch_knowledge(kids)
                         # 这条知识又在聊天里冒出来了 → 频率 +1
@@ -2452,7 +2561,7 @@ class LingguangMemory(Star):
                     cards = await self.store.match_person_cards(query, limit=2)
                     pblock = self._format_person_cards(cards)
                     if pblock:
-                        text = (text + "\n" + pblock) if text else pblock
+                        text = self._add_block(text, pblock)
             except Exception as e:
                 logger.debug(f"[human_like_mem] 人物卡注入失败: {e!r}")
             # 我拿不准的：被反复问过但还没学会的
@@ -2464,7 +2573,7 @@ class LingguangMemory(Star):
                     urows = [r for r in urows if int(r.get("asked_count") or 0) >= 2]
                     ublock = self._format_unknowns(urows[: int(self.conf.get("unknown_inject_count", 2) or 2)])
                     if ublock:
-                        text = (text + "\n" + ublock) if text else ublock
+                        text = self._add_block(text, ublock)
             except Exception as e:
                 logger.debug(f"[human_like_mem] 拿不准注入失败: {e!r}")
             # 工具自识：让她知道自己手上有哪些工具
@@ -2472,7 +2581,7 @@ class LingguangMemory(Star):
                 if bool(self.conf.get("tools_inject_enabled", True)):
                     tline = self._tools_line()
                     if tline:
-                        text = (text + "\n" + tline) if text else tline
+                        text = self._add_block(text, tline)
             except Exception as e:
                 logger.debug(f"[human_like_mem] 工具自识注入失败: {e!r}")
             # 精准边界：问句才自检，把握不高才提醒（放最后，临近回答）
@@ -2483,7 +2592,7 @@ class LingguangMemory(Star):
                     judge = await self._judge_knowledge(query)
                     boundary = self._format_boundary(judge) if judge else ""
                     if boundary:
-                        text = (text + "\n" + boundary) if text else boundary
+                        text = self._add_block(text, boundary)
             except Exception as e:
                 logger.debug(f"[human_like_mem] 边界提醒失败: {e!r}")
             if text:
@@ -3038,23 +3147,16 @@ class LingguangMemory(Star):
         cache[key] = (now, got)
         if len(cache) > 200:
             self._judge_cache = dict(list(cache.items())[-100:])
-        # 真不知道才记账：这是模型判的，不是关键词猜的
+        # 自检只做临场边界提示 + 触发去学；不再写 unknowns
+        # （unknowns 只留给「回忆/查工具真的没找到」）
         if float(got.get("p") or 0) < selfcheck.MAYBE_AT:
-            try:
-                await self.store.record_unknown(
-                    q,
-                    source="judge",
-                    note=str(got.get("reason") or "")[:200],
-                    confidence=float(got.get("p") or 0),
-                    missing=str(got.get("missing") or ""),
-                    judge="llm",
-                )
-                if bool(self.conf.get("learn_on_unknown", True)):
+            if bool(self.conf.get("learn_on_unknown", True)):
+                try:
                     await self._request_learn(
                         q, str(got.get("missing") or got.get("reason") or "")[:200]
                     )
-            except Exception:
-                pass
+                except Exception:
+                    pass
         return got
 
     async def _request_learn(self, topic: str, reason: str = "") -> None:

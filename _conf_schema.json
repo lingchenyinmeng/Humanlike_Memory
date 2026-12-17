@@ -365,7 +365,7 @@
   },
   "imp_exp_k_cold": {
     "description": "冷：重要性指数陡度",
-    "hint": "默认 2.8（比热更陡）",
+    "hint": "worth（0~1）→ 概率倍率的陡度：worth=0.5 时倍率 1.0；默认 2.8",
     "type": "float",
     "default": 2.8
   },
@@ -572,5 +572,35 @@
     "hint": "开：自检判「不知道」时，写一条学习待办，让她尽快去学",
     "type": "bool",
     "default": true
+  },
+  "inject_total_chars": {
+    "description": "注入总字数上限",
+    "hint": "所有注入块加起来超过这个数，排在后面的整块丢掉。默认 2200，0 = 不限",
+    "type": "int",
+    "default": 2200
+  },
+  "cold_worth_weights": {
+    "description": "冷活化「值得回想」权重",
+    "hint": "六个维度按权重加总（0~1）：level 分量 / unresolved 没完的事 / emotion 情绪温度 / owner 跟主人有关 / evidence 可信度 / detail 具体可聊。格式：level=0.34,unresolved=0.20,...",
+    "type": "string",
+    "default": "level=0.34,unresolved=0.20,emotion=0.16,owner=0.16,evidence=0.08,detail=0.06"
+  },
+  "cold_conflict_penalty": {
+    "description": "冷活化避开冲突的倍率",
+    "hint": "真骂/批评/强烈负面情绪的记忆在冷活化里乘以这个倍率，默认 0.4；1 = 不规避",
+    "type": "float",
+    "default": 0.4
+  },
+  "cold_candidates": {
+    "description": "每次冷活化最多看多少条候选",
+    "hint": "从冷活化火花里取前 N 条打分，默认 200",
+    "type": "int",
+    "default": 200
+  },
+  "cold_roll_top": {
+    "description": "打分后参与掷骰的条数",
+    "hint": "按概率从高到低取前 N 条掷骰，默认 60",
+    "type": "int",
+    "default": 60
   }
 }

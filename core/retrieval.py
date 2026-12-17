@@ -187,7 +187,15 @@ def rerank(
     *,
     content_of=lambda x: getattr(x, "content", ""),
     status_of=lambda x: getattr(x, "status", ""),
-    importance_of=lambda x: getattr(x, "importance", 0.5),
+    importance_of=lambda x: (
+        min(
+            1.0,
+            0.5 * float(getattr(x, "importance", 0.5) or 0.5)
+            + 0.5 * (int(getattr(x, "level", 0) or 0) / 5.0),
+        )
+        if int(getattr(x, "level", 0) or 0) > 0
+        else float(getattr(x, "importance", 0.5) or 0.5)
+    ),
     dormant_penalty: float = 0.3,
     candidate_penalty: float = 0.5,
     limit: int = 5,
