@@ -3048,16 +3048,16 @@ class LingguangMemory(Star):
         return "；".join(parts)
 
     def _learning_db(self) -> str:
-        """学习插件的库（只读）。没装就空。"""
+        """学习库（只读；v2.0 起并入 Humanlike_AloneTime，兼容旧目录）。"""
         try:
-            cand = os.path.join(
-                os.path.dirname(self.data_dir),
-                "Humanlike_Learning",
-                "learning.db",
-            )
-            return cand if os.path.exists(cand) else ""
+            root = os.path.dirname(self.data_dir)
+            for folder in ("Humanlike_AloneTime", "Humanlike_Learning"):
+                cand = os.path.join(root, folder, "learning.db")
+                if os.path.exists(cand):
+                    return cand
         except Exception:
-            return ""
+            pass
+        return ""
 
     async def _collect_evidence(self, question: str) -> list[dict]:
         """把这个问题的所有家底摆出来：记忆 / 知识 / 学过的。"""
@@ -3162,12 +3162,14 @@ class LingguangMemory(Star):
     async def _request_learn(self, topic: str, reason: str = "") -> None:
         """把「她不知道」写进学习插件的待办，让它 30 秒内看见。"""
         try:
-            cand = os.path.join(
-                os.path.dirname(self.data_dir),
-                "Humanlike_Learning",
-                "learning.db",
-            )
-            if not os.path.exists(cand):
+            cand = ""
+            root = os.path.dirname(self.data_dir)
+            for folder in ("Humanlike_AloneTime", "Humanlike_Learning"):
+                p2 = os.path.join(root, folder, "learning.db")
+                if os.path.exists(p2):
+                    cand = p2
+                    break
+            if not cand:
                 return
             t = str(topic or "").strip()[:120]
             if not t:
