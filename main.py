@@ -2264,7 +2264,7 @@ class LingguangMemory(Star):
             max_chars = int(self.conf.get("knowledge_inject_chars", 200) or 200)
         except (TypeError, ValueError):
             max_chars = 200
-        label = {"subject": "学科", "person": "某人", "common": "常识", "skill": "技能"}
+        label = {"subject": "学科", "person": "某人", "common": "常识", "skill": "技能", "self": "经历"}
         lines: list[str] = []
         used = 0
         for r in rows:
@@ -3398,7 +3398,7 @@ class LingguangMemory(Star):
             except Exception:
                 pass
             return "这个我没学过。"
-        label = {"subject": "学科", "person": "某人", "common": "常识", "skill": "技能"}
+        label = {"subject": "学科", "person": "某人", "common": "常识", "skill": "技能", "self": "经历"}
         out = ["我学到的："]
         for r in rows:
             tag = label.get(str(r.get("category") or ""), "")
