@@ -951,6 +951,58 @@ class LingguangMemory(Star):
             logger.info(f"[human_like_mem] 睡眠重判：抽 {len(atoms)} 条，改判 {changed} 条")
         return changed
 
+    def _activation_subject(self, act: dict) -> tuple[str, str]:
+        """判断一条被活化的记忆说的是谁（主人 / 自己 / 别人），免得把别人的事说成自己的。"""
+        who_id = str(act.get("who_id") or "").strip()
+        who_name = str(act.get("who_name") or "").strip()
+        content = str(act.get("content") or "").strip()
+        owner_id = str(self.owner_id or "").strip()
+        try:
+            from .core import names as names_mod
+        except Exception:
+            names_mod = None
+        is_owner = bool(who_id and owner_id and who_id == owner_id)
+        is_bot = False
+        if names_mod is not None:
+            is_owner = is_owner or names_mod.is_owner_name(who_name)
+            is_bot = names_mod.is_bot_name(who_name)
+        # 旧记忆有时没有 who_name/who_id：靠开头名字猜一下
+        if not who_id and not who_name and names_mod is not None:
+            for nm in sorted(names_mod.owner_names(), key=len, reverse=True):
+                if nm and content.startswith(nm):
+                    is_owner, who_name = True, nm
+                    break
+            if not is_owner:
+                for nm in sorted(names_mod.bot_names(), key=len, reverse=True):
+                    if nm and content.startswith(nm):
+                        is_bot, who_name = True, nm
+                        break
+        if is_owner:
+            label = "主人" + (f"（{who_name}）" if who_name and who_name != "主人" else "")
+            return "owner", label
+        if is_bot or (not who_id and not is_owner):
+            label = "你自己" + (f"（{who_name}）" if who_name else "")
+            return "self", label
+        if who_name:
+            return "other", f"「{who_name}」"
+        return "unknown", "不确定是谁"
+
+    def _subject_hint(self, act: dict) -> str:
+        kind, label = self._activation_subject(act)
+        if kind == "owner":
+            return (
+                f"这件事的主角是{label}，不是你。不要把主人的经历、病痛说成你自己的；"
+                "原文没有说现在的结果，就不要替主人编（比如「现在好多了」「已经好了」）。"
+            )
+        if kind == "other":
+            return (
+                f"这件事的主角是{label}，不是你，也不是主人；"
+                "不要把他/她的事说成你自己的。"
+            )
+        if kind == "self":
+            return "这件事的主角是你自己；用第一人称说，但不要编记忆里没有的事。"
+        return "先看清这件事的主角是谁；不要把别人的事说成你自己的。"
+
     async def _hot_spark(self, event: AstrMessageEvent) -> str:
         """聊天中突然想起一条：返回要注入的提示词片段（空串 = 没想起）。"""
         if self.store is None:
@@ -1020,10 +1072,11 @@ class LingguangMemory(Star):
                     pass
 
             # 先让她自己过一遍脑子：该不该提、怎么提
+            subject_hint = self._subject_hint(r)
             raw_block = (
                 "[你此刻突然想起]\n"
                 f"{content}{dnote}{tail}\n"
-                "（这是你自己的事：「我」指你自己，「你」就是主人。别用第三人称说自己或他。）\n"
+                f"（{subject_hint} 别用第三人称说自己或主人。）\n"
                 "想起就自然带一句，别硬提；不想提就略过，别解释为什么想起。"
             )
             if bool(self.conf.get("hot_think_enabled", True)):
@@ -1039,6 +1092,7 @@ class LingguangMemory(Star):
                 thought = await self._think_before_say(
                     content=content + dnote + tail,
                     event=event,
+                    subject_hint=subject_hint,
                 )
                 if thought is None:  # 思考失败 → 退回原样注入
                     await _note()
@@ -1057,7 +1111,7 @@ class LingguangMemory(Star):
         return ""
 
     async def _think_before_say(
-        self, *, content: str, event: AstrMessageEvent
+        self, *, content: str, event: AstrMessageEvent, subject_hint: str = ""
     ) -> "str | None":
         """活化想起来之后，先让模型自己过一轮：要不要提、怎么提。
 
@@ -1078,13 +1132,14 @@ class LingguangMemory(Star):
         prompt = (
             f"现在是{scene}，{who}刚说了：{said or '（没说话/在群里刷着）'}\n"
             f"你心里忽然浮现出这件事：{content}\n\n"
-            "先自己过一遍，别急着说：\n"
-            "1. 这件事跟眼前的话搭不搭？现在提会不会突兀？\n"
-            "2. 提出来是让他舒服，还是扫兴/催他/翻旧账？\n"
-            "3. 要提的话，一句话怎么说最自然？\n\n"
-            "只输出两种之一：\n"
-            "- 不想提，就只输出 SKIP\n"
-            "- 想提，就输出那一句话（不超过 30 字，你自己的口吻，别写「我想起」「我记得」）"
+            + (f"（{subject_hint}）\n" if subject_hint else "")
+            + "先自己过一遍，别急着说：\n"
+            + "1. 这件事跟眼前的话搭不搭？现在提会不会突兀？\n"
+            + "2. 提出来是让他舒服，还是扫兴/催他/翻旧账？\n"
+            + "3. 要提的话，一句话怎么说最自然？\n\n"
+            + "只输出两种之一：\n"
+            + "- 不想提，就只输出 SKIP\n"
+            + "- 想提，就输出那一句话（不超过 30 字，你自己的口吻，别写「我想起」「我记得」）"
         )
         try:
             provider = self.context.get_using_provider()
@@ -1216,12 +1271,14 @@ class LingguangMemory(Star):
             )
         except Exception:
             dnote = ""
+        subject_hint = self._subject_hint(act)
         prompt = (
             f"你此刻闲着，突然想起一件事：{content}{dnote}"
             + (f"（{note}）" if note else "")
-            + "\n（这是你自己的事：「我」指你自己，「你」就是正在看这条消息的主人；"
-            "别用第三人称说自己或他。日子已经过去的，就按「过完了、还挺高兴」来说，"
-            "别再说「快到了」。）"
+            + f"\n（{subject_hint} 别用第三人称说自己或主人。"
+            "日子已经过去就按过去说，别再说「快到了」；"
+            "原文没说现在怎样，就不要替人编结果。想主动说时主语要分清，"
+            "别把别人的事说成自己的。）"
             + "\n\n要不要主动找主人说一句？自然点，像随口提起，不超过 40 个字；"
             "不想说就只回 SKIP。"
         )

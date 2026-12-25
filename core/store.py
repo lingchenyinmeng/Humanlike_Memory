@@ -2482,7 +2482,7 @@ class MemoryStore:
     _ACT_SELECT = (
         "a.*, t.content, t.importance, t.metadata, t.layer, t.level, "
         "t.emotion, t.valence, t.arousal, t.with_owner, t.evidence, "
-        "t.nature, t.who_id, t.person_ids, t.said_at, t.create_time"
+        "t.nature, t.who_id, t.who_name, t.person_ids, t.said_at, t.create_time"
     )
 
     async def list_activations(self, *, kind: str = "", limit: int = 200) -> list[dict]:
