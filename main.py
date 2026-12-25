@@ -991,12 +991,12 @@ class LingguangMemory(Star):
         kind, label = self._activation_subject(act)
         if kind == "owner":
             return (
-                f"这件事的主角是{label}，不是你。不要把主人的经历、病痛说成你自己的；"
+                f"这件事的主角是{label}，不是你自己。不要把主人的经历、病痛说成你自己的；"
                 "原文没有说现在的结果，就不要替主人编（比如「现在好多了」「已经好了」）。"
             )
         if kind == "other":
             return (
-                f"这件事的主角是{label}，不是你，也不是主人；"
+                f"这件事的主角是{label}，不是你自己，也不是主人；"
                 "不要把他/她的事说成你自己的。"
             )
         if kind == "self":
@@ -1050,10 +1050,14 @@ class LingguangMemory(Star):
                 pass
             note = str(r.get("note") or "").strip()
             tail = f"（{note}）" if note else ""
+            raw_content = str(r.get("content") or "")[:120]
             content = injector_mod.normalize_text(
-                str(r.get("content") or "")[:120],
+                raw_content,
                 is_group=not event.is_private_chat(),
             )
+            # 主人/别人的记忆保留名字，别把名字换成「你」；否则她会把「你」当成自己
+            if self._activation_subject(r)[0] != "self":
+                content = raw_content
             dnote = ""
             try:
                 dnote = activation.date_note(
@@ -1258,11 +1262,14 @@ class LingguangMemory(Star):
         if not session:
             logger.debug("[human_like_mem] 没有主人私聊 session，跳过主动消息")
             return
-        content = str(act.get("content") or "").strip()
+        raw_content = str(act.get("content") or "").strip()
         note = str(act.get("note") or "").strip()
-        if not content:
+        if not raw_content:
             return
-        content = injector_mod.normalize_text(content, is_group=False)
+        content = injector_mod.normalize_text(raw_content, is_group=False)
+        # 主人/别人的记忆保留名字，别把名字换成「你」；否则她会把「你」当成自己
+        if self._activation_subject(act)[0] != "self":
+            content = raw_content
         try:
             dnote = activation.date_note(
                 str(act.get("content") or ""),

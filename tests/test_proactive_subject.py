@@ -112,6 +112,8 @@ class TestActivationSubject(unittest.TestCase):
             self.assertIn("主角是主人（噩壤），不是你", prompt)
             self.assertIn("不要把主人的经历、病痛说成你自己的", prompt)
             self.assertIn("不要替主人编", prompt)
+            self.assertIn("噩壤在2026年12月22日23:56说咽喉炎", prompt)
+            self.assertNotIn("你在2026年12月22日23:56说咽喉炎", prompt)
             self.assertNotIn("这是你自己的事", prompt)
             self.assertEqual(len(p.context.sent), 1)
             self.assertEqual(p.store.hits[0][0], 5575)
