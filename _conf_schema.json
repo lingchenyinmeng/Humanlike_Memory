@@ -602,5 +602,11 @@
     "hint": "按概率从高到低取前 N 条掷骰，默认 60",
     "type": "int",
     "default": 60
+  },
+  "review_proactive_enabled": {
+    "description": "复习到的旧记忆是否也主动发消息",
+    "hint": "默认关。到期的复习项只静默推进下次复习，不拿来当「突然想起」发给主人；开了也只会提自己和主人的事",
+    "type": "bool",
+    "default": false
   }
 }

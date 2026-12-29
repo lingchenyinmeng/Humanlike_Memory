@@ -993,15 +993,35 @@ class LingguangMemory(Star):
             return (
                 f"这件事的主角是{label}，不是你自己。不要把主人的经历、病痛说成你自己的；"
                 "原文没有说现在的结果，就不要替主人编（比如「现在好多了」「已经好了」）。"
+                "只照原文事实说，不要改谁对谁做了什么。"
             )
         if kind == "other":
             return (
                 f"这件事的主角是{label}，不是你自己，也不是主人；"
-                "不要把他/她的事说成你自己的。"
+                "不要把他/她的事说成你自己的。只照原文事实说，不要改谁对谁做了什么。"
             )
         if kind == "self":
-            return "这件事的主角是你自己；用第一人称说，但不要编记忆里没有的事。"
+            return (
+                "这件事的主角是你自己；用第一人称说，但不要编记忆里没有的事。"
+                "只照原文事实说，不要改谁对谁做了什么。"
+            )
         return "先看清这件事的主角是谁；不要把别人的事说成你自己的。"
+
+    @staticmethod
+    def _is_skip_like(text: str) -> bool:
+        """模型没按约定只回 SKIP、而是解释“不说了”时，也当作跳过。"""
+        s = re.sub(r"\s+", "", str(text or ""))
+        if not s:
+            return True
+        if s.upper().startswith("SKIP"):
+            return True
+        return any(
+            s.startswith(p) or p in s[:24]
+            for p in (
+                "不用提", "不需要提", "没必要提", "不必提", "不提了",
+                "还是不说了", "算了不说了", "不用说了",
+            )
+        )
 
     async def _hot_spark(self, event: AstrMessageEvent) -> str:
         """聊天中突然想起一条：返回要注入的提示词片段（空串 = 没想起）。"""
@@ -1141,6 +1161,7 @@ class LingguangMemory(Star):
             + "1. 这件事跟眼前的话搭不搭？现在提会不会突兀？\n"
             + "2. 提出来是让他舒服，还是扫兴/催他/翻旧账？\n"
             + "3. 要提的话，一句话怎么说最自然？\n\n"
+            + "（只照记忆里明确写了的事，别改谁对谁做了什么；拿不准就只输出 SKIP。）\n"
             + "只输出两种之一：\n"
             + "- 不想提，就只输出 SKIP\n"
             + "- 想提，就输出那一句话（不超过 30 字，你自己的口吻，别写「我想起」「我记得」）"
@@ -1164,11 +1185,28 @@ class LingguangMemory(Star):
         except Exception as e:
             logger.debug(f"[human_like_mem] 活化思考失败，退回直接注入: {e!r}")
             return None
-        if not text or text.upper().startswith("SKIP"):
+        if not text or self._is_skip_like(text):
             return ""
         # 去掉偶发的引号/前缀
         text = text.strip().strip("\"'“”「」")
         return text[:80]
+
+    async def _silence_due_reviews(self, rows: list[dict]) -> int:
+        """到期复习项只推进复习进度，不拿它们当主动消息素材。"""
+        n = 0
+        for r in rows or []:
+            if not int(r.get("review") or 0):
+                continue
+            if self._review_not_due(r):
+                continue
+            try:
+                await self.store.record_hit(
+                    int(r["atom_id"]), next_at=self._next_review_for(r)
+                )
+                n += 1
+            except Exception:
+                pass
+        return n
 
     async def _cold_sparks(self) -> None:
         """空闲时突然想起一条，可能主动发条消息。"""
@@ -1209,10 +1247,21 @@ class LingguangMemory(Star):
         except Exception as e:
             logger.debug(f"[human_like_mem] 取冷活化失败: {e!r}")
             return
+        review_proactive = bool(self.conf.get("review_proactive_enabled", False))
+        if not review_proactive:
+            silent = await self._silence_due_reviews(rows)
+            if silent:
+                logger.info(f"[human_like_mem] 静默复习了 {silent} 条到期记忆（不主动发消息）")
         w_spec = str(self.conf.get("cold_worth_weights") or "") or cold_mod.DEFAULT_WEIGHTS
         conflict_pen = float(self.conf.get("cold_conflict_penalty", 0.4) or 0.4)
         scored = []
         for r in rows:
+            # 复习项默认只静默推进，不能当“突然想起”发给主人
+            if int(r.get("review") or 0) and not review_proactive:
+                continue
+            # 冷活化主动消息只提她自己/主人的事；别人的八卦留给聊天里再想起
+            if self._activation_subject(r)[0] not in ("self", "owner"):
+                continue
             if self._review_not_due(r):
                 continue
             imp = float(r.get("importance") or 0.5)
@@ -1285,7 +1334,9 @@ class LingguangMemory(Star):
             + f"\n（{subject_hint} 别用第三人称说自己或主人。"
             "日子已经过去就按过去说，别再说「快到了」；"
             "原文没说现在怎样，就不要替人编结果。想主动说时主语要分清，"
-            "别把别人的事说成自己的。）"
+            "别把别人的事说成自己的。只照这条记忆里明确写了的事说，不要补充没写的；"
+            "不要改谁对谁做了什么（比如「我欠你」不能说成「你欠我」，"
+            "「我让你早睡」不能说成「我早睡了」）。拿不准就只回 SKIP，不要解释。）"
             + "\n\n要不要主动找主人说一句？自然点，像随口提起，不超过 40 个字；"
             "不想说就只回 SKIP。"
         )
@@ -1309,7 +1360,7 @@ class LingguangMemory(Star):
             )
         except Exception:
             pass
-        if not text or text.upper().startswith("SKIP") or len(text) > 120:
+        if not text or self._is_skip_like(text) or len(text) > 120:
             logger.info(f"[human_like_mem] 想起但没开口: {content[:30]}")
             return
         try:
